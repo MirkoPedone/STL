@@ -265,13 +265,34 @@ export interface ProgressNotification {
 }
 
 function formatGradioError(err: unknown, spaceId: string, hasHfToken: boolean): string {
-  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : JSON.stringify(err);
+  const raw =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string'
+      ? err
+      : typeof (err as { message?: unknown })?.message === 'string'
+      ? String((err as { message: string }).message)
+      : JSON.stringify(err);
   const lower = raw.toLowerCase();
 
-  if (lower.includes('zerogpu') || lower.includes('gpu quota') || lower.includes('exceeded your') || lower.includes('daily quota')) {
+  if (
+    lower.includes('zerogpu') ||
+    lower.includes('gpu quota') ||
+    lower.includes('runs limit') ||
+    lower.includes('exceeded your') ||
+    lower.includes('daily quota')
+  ) {
+    // Extract exact wait time ONLY if Hugging Face explicitly includes one (e.g. "0:42:15" or "12 minutes")
+    const hmsMatch = raw.match(/\b(\d{1,2}:\d{2}:\d{2})\b/);
+    const unitMatch = raw.match(/\b(?:in|wait)\s+(\d+\s*(?:seconds?|minutes?|hours?|min|sec|h))\b/i);
+    const exactWait = hmsMatch?.[1] || unitMatch?.[1] || null;
+    const waitInfo = exactWait
+      ? ` Tempo indicato da Hugging Face per il ripristino: ${exactWait}.`
+      : ' (Hugging Face non comunica l\'orario esatto di reset per questo limite).';
+
     return hasHfToken
-      ? `Quota ZeroGPU temporaneamente esaurita per il tuo account su "${spaceId}". Attendi qualche minuto oppure prova un altro Space preset.`
-      : `Quota ZeroGPU anonima raggiunta sull'IP corrente per "${spaceId}". Aggiungi un HF_TOKEN gratuito nel file .env per ottenere molta più quota gratuita, oppure riprova tra qualche minuto.`;
+      ? `Quota gratuita ZeroGPU temporaneamente raggiunta sul tuo account Hugging Face per "${spaceId}".${waitInfo} Nel frattempo puoi usare la modalità "Pezzo Tecnico / CAD" (usa Gemini).`
+      : `Quota ZeroGPU anonima raggiunta sull'IP corrente per "${spaceId}".${waitInfo} Aggiungi un HF_TOKEN gratuito nel file .env per aumentare la quota.`;
   }
   if (lower.includes('queue') && lower.includes('full')) {
     return `La coda pubblica dello Space "${spaceId}" è piena in questo momento. Riprova tra 30 secondi o passa a un altro Space (es. trellis-community/TRELLIS o tencent/Hunyuan3D-2).`;
@@ -291,114 +312,30 @@ async function runGradioJob(
   payload: Record<string, unknown> | unknown[],
   stepLabel: string,
   onProgress: (info: ProgressNotification) => void,
-  timeoutMs = 240000
+  timeoutMs = 180000
 ): Promise<unknown[]> {
-  const job = (
-    client.submit as (
-      ep: string,
-      data: Record<string, unknown> | unknown[],
-      event_data?: unknown,
-      trigger_id?: number | null,
-      all_events?: boolean
-    ) => ReturnType<Client['submit']>
-  )(endpoint, payload, null, null, true);
+  onProgress({
+    stage: 'generating',
+    message: `${stepLabel} in corso su GPU Hugging Face...`,
+  });
 
   let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
   const timeoutPromise = new Promise<never>((_, reject) => {
     timeoutHandle = setTimeout(() => {
-      try {
-        job.cancel();
-      } catch {
-        // ignore
-      }
       reject(new Error(`Timeout dopo ${Math.round(timeoutMs / 1000)}s sull'endpoint ${endpoint}`));
     }, timeoutMs);
   });
 
-  const iterate = async (): Promise<unknown[]> => {
-    let finalData: unknown[] | null = null;
-    let statusComplete = false;
+  try {
+    const res = await Promise.race([
+      client.predict(endpoint, payload as Record<string, unknown>),
+      timeoutPromise,
+    ]);
 
-    for await (const msg of job) {
-      if (msg.type === 'data') {
-        finalData = msg.data as unknown[];
-        if (statusComplete) {
-          break;
-        }
-      } else if (msg.type === 'status') {
-        if (msg.stage === 'error') {
-          const errDetail =
-            typeof msg.message === 'string'
-              ? msg.message
-              : Array.isArray(msg.message)
-              ? msg.message.map((m) => m.message).join('; ')
-              : `Errore durante ${stepLabel}`;
-          throw new Error(errDetail);
-        }
-
-        if (msg.stage === 'complete') {
-          statusComplete = true;
-          if (finalData !== null) {
-            break;
-          }
-          continue;
-        }
-
-        const originalMsg = (msg as { original_msg?: string }).original_msg;
-
-        if (msg.stage === 'pending' && originalMsg === 'process_starts') {
-          onProgress({
-            stage: 'generating',
-            message: `${stepLabel} in corso su GPU...`,
-          });
-        } else if (msg.stage === 'pending') {
-          const pos = typeof msg.position === 'number' ? msg.position + 1 : null;
-          const size = typeof msg.size === 'number' ? msg.size : null;
-          const eta = typeof msg.eta === 'number' ? Math.max(1, Math.round(msg.eta)) : null;
-          const queueText =
-            pos !== null
-              ? `In coda ZeroGPU (${pos}${size ? `/${size}` : ''})${eta ? ` — avvio stimato ~${eta}s` : ''}`
-              : `${stepLabel}: in attesa di allocazione GPU...`;
-          onProgress({
-            stage: 'queue',
-            message: queueText,
-            queuePosition: pos,
-            queueSize: size,
-            etaSeconds: eta,
-          });
-        } else if (msg.stage === 'generating' || msg.stage === 'streaming') {
-          let pct: number | null = null;
-          let detail = `${stepLabel} in corso su GPU...`;
-          const pData = Array.isArray(msg.progress_data) ? msg.progress_data[0] : msg.progress_data;
-          if (pData) {
-            if (typeof pData.progress === 'number') {
-              pct = Math.round(pData.progress * 100);
-            } else if (typeof pData.index === 'number' && typeof pData.length === 'number' && pData.length > 0) {
-              pct = Math.round((pData.index / pData.length) * 100);
-            }
-            if (pData.desc) {
-              detail = `${stepLabel}: ${pData.desc}${pct !== null ? ` (${pct}%)` : ''}`;
-            } else if (pct !== null) {
-              detail = `${stepLabel} in corso (${pct}%)...`;
-            }
-          }
-          onProgress({
-            stage: 'generating',
-            message: detail,
-            progressPercent: pct,
-          });
-        }
-      }
-    }
-
-    if (!finalData) {
+    if (!res || !Array.isArray(res.data)) {
       throw new Error(`Nessun dato restituito dallo Space per ${endpoint}.`);
     }
-    return finalData;
-  };
-
-  try {
-    return await Promise.race([iterate(), timeoutPromise]);
+    return res.data;
   } finally {
     if (timeoutHandle) clearTimeout(timeoutHandle);
   }
@@ -553,7 +490,6 @@ export async function generateOrganic3D(
   try {
     client = await Client.connect(hub.id, {
       ...(hfToken ? { hf_token: hfToken } : {}),
-      events: ['data', 'status'],
     });
 
     const apiInfo = (await client.view_api()) as {
