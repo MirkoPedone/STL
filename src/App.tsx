@@ -44,8 +44,6 @@ export const App: React.FC = () => {
   const [objects, setObjects] = useState<PlateObject[]>(initialStore.objects);
   const [selectedObjectId, setSelectedObjectId] = useState<string | null>(initialStore.selectedObjectId);
   const [storageWarning, setStorageWarning] = useState<boolean>(false);
-  const objectsRef = useRef<PlateObject[]>([]);
-  objectsRef.current = objects;
 
   const [userKeys, setUserKeys] = useState<UserApiKeys>(() => loadUserApiKeys());
   const [geminiDraft, setGeminiDraft] = useState<string>(userKeys.geminiApiKey);
@@ -106,14 +104,6 @@ export const App: React.FC = () => {
     const savedAll = saveStoredObjects(objects, selectedObjectId);
     setStorageWarning(!savedAll && objects.length > 0);
   }, [objects, selectedObjectId]);
-
-  useEffect(() => {
-    return () => {
-      for (const obj of objectsRef.current) {
-        obj.geometry.dispose();
-      }
-    };
-  }, []);
 
   useEffect(() => {
     let mounted = true;
@@ -202,19 +192,18 @@ export const App: React.FC = () => {
 
   const handleToggleObjectOnPlate = (id: string) => {
     let nextSelected: string | null = selectedObjectId;
-    setObjects((prev) =>
-      prev.map((obj) => {
-        if (obj.id !== id) return obj;
-        const nextOnPlate = !obj.onPlate;
-        if (!nextOnPlate && selectedObjectId === id) {
-          const fallback = prev.find((other) => other.id !== id && other.onPlate);
-          nextSelected = fallback ? fallback.id : null;
-        } else if (nextOnPlate) {
-          nextSelected = id;
-        }
-        return { ...obj, onPlate: nextOnPlate };
-      })
-    );
+    const nextObjects = objects.map((obj) => {
+      if (obj.id !== id) return obj;
+      const nextOnPlate = !obj.onPlate;
+      if (!nextOnPlate && selectedObjectId === id) {
+        const fallback = objects.find((other) => other.id !== id && other.onPlate);
+        nextSelected = fallback ? fallback.id : null;
+      } else if (nextOnPlate) {
+        nextSelected = id;
+      }
+      return { ...obj, onPlate: nextOnPlate };
+    });
+    setObjects(nextObjects);
     setSelectedObjectId(nextSelected);
   };
 

@@ -85,13 +85,11 @@ function writeJson(key: string, value: unknown): boolean {
 }
 
 function uint8ToBase64(bytes: Uint8Array): string {
-  const chunkSize = 0x8000;
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const slice = bytes.subarray(i, i + chunkSize);
-    binary += String.fromCharCode(...slice);
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i++) {
+    parts.push(String.fromCharCode(bytes[i]));
   }
-  return btoa(binary);
+  return btoa(parts.join(''));
 }
 
 function base64ToUint8(base64: string): Uint8Array {
