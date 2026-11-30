@@ -83,7 +83,8 @@ app.post('/api/gemini/precheck', upload.array('photos', 8), async (req, res) => 
       return;
     }
 
-    const analysis = await analyzePhotosFor3D(files);
+    const geminiKeyOverride = req.header('x-gemini-api-key') || undefined;
+    const analysis = await analyzePhotosFor3D(files, geminiKeyOverride);
     res.json(analysis);
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Errore sconosciuto durante il pre-check Gemini.';
@@ -99,7 +100,8 @@ app.post('/api/hf/inspect-space', async (req, res) => {
       res.status(400).json({ error: 'Inserisci un ID Space Hugging Face valido (es. tencent/Hunyuan3D-2).' });
       return;
     }
-    const inspection = await inspectHfSpace(spaceId);
+    const hfTokenOverride = req.header('x-hf-token') || undefined;
+    const inspection = await inspectHfSpace(spaceId, hfTokenOverride);
     res.json(inspection);
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Impossibile verificare lo Space Hugging Face.';
@@ -131,12 +133,14 @@ app.post('/api/hf/generate-3d', upload.array('photos', 8), async (req, res) => {
   };
 
   try {
+    const hfTokenOverride = req.header('x-hf-token') || undefined;
     const generated = await generateOrganic3D(
       {
         spaceId,
         images: files,
         removeBackground,
         steps,
+        hfTokenOverride,
       },
       (progress) => {
         sendEvent({
@@ -216,6 +220,7 @@ app.post('/api/gemini/cad', upload.array('photos', 4), async (req, res) => {
       return;
     }
 
+    const geminiKeyOverride = req.header('x-gemini-api-key') || undefined;
     const cadResult = await generateOrRefineCad({
       images: files,
       description,
@@ -223,6 +228,7 @@ app.post('/api/gemini/cad', upload.array('photos', 4), async (req, res) => {
       history,
       currentCode,
       refinementPrompt,
+      apiKeyOverride: geminiKeyOverride,
     });
 
     res.json(cadResult);

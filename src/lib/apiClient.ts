@@ -5,6 +5,19 @@ import type {
   PrecheckResult,
   SpaceInspection,
 } from '../types';
+import { loadUserApiKeys } from './storage';
+
+function buildAuthHeaders(extra?: Record<string, string>): Record<string, string> {
+  const keys = loadUserApiKeys();
+  const headers: Record<string, string> = { ...(extra ?? {}) };
+  if (keys.geminiApiKey) {
+    headers['x-gemini-api-key'] = keys.geminiApiKey;
+  }
+  if (keys.hfToken) {
+    headers['x-hf-token'] = keys.hfToken;
+  }
+  return headers;
+}
 
 export async function fetchApiStatus(): Promise<ApiConfigStatus> {
   const res = await fetch('/api/status');
@@ -22,6 +35,7 @@ export async function runPhotoPrecheckApi(files: File[]): Promise<PrecheckResult
 
   const res = await fetch('/api/gemini/precheck', {
     method: 'POST',
+    headers: buildAuthHeaders(),
     body: formData,
   });
 
@@ -35,7 +49,7 @@ export async function runPhotoPrecheckApi(files: File[]): Promise<PrecheckResult
 export async function inspectSpaceApi(spaceId: string): Promise<SpaceInspection> {
   const res = await fetch('/api/hf/inspect-space', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ spaceId }),
   });
 
@@ -68,6 +82,7 @@ export async function streamOrganic3DGeneration(
 
   const res = await fetch('/api/hf/generate-3d', {
     method: 'POST',
+    headers: buildAuthHeaders(),
     body: formData,
     signal,
   });
@@ -156,6 +171,7 @@ export async function generateOrRefineCadApi(params: {
 
   const res = await fetch('/api/gemini/cad', {
     method: 'POST',
+    headers: buildAuthHeaders(),
     body: formData,
   });
 

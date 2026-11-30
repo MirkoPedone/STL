@@ -5,6 +5,12 @@ const PREFS_KEY = 'stl-workbench:prefs:v1';
 const OBJECTS_KEY = 'stl-workbench:objects:v1';
 const ORGANIC_PREFS_KEY = 'stl-workbench:organic:v1';
 const CAD_SESSION_KEY = 'stl-workbench:cad:v1';
+const API_KEYS_KEY = 'stl-workbench:api-keys:v1';
+
+export interface UserApiKeys {
+  geminiApiKey: string;
+  hfToken: string;
+}
 
 export interface ViewerPrefs {
   mode: AppMode;
@@ -247,4 +253,27 @@ export function loadCadSession(): Partial<CadSessionState> | null {
 
 export function saveCadSession(session: CadSessionState): void {
   writeJson(CAD_SESSION_KEY, session);
+}
+
+export function loadUserApiKeys(): UserApiKeys {
+  const stored = readJson<Partial<UserApiKeys>>(API_KEYS_KEY);
+  return {
+    geminiApiKey: typeof stored?.geminiApiKey === 'string' ? stored.geminiApiKey.trim() : '',
+    hfToken: typeof stored?.hfToken === 'string' ? stored.hfToken.trim() : '',
+  };
+}
+
+export function saveUserApiKeys(keys: UserApiKeys): void {
+  writeJson(API_KEYS_KEY, {
+    geminiApiKey: keys.geminiApiKey.trim(),
+    hfToken: keys.hfToken.trim(),
+  });
+}
+
+export function clearUserApiKeys(): void {
+  try {
+    window.localStorage.removeItem(API_KEYS_KEY);
+  } catch {
+    // ignore
+  }
 }

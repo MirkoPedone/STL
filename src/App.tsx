@@ -1,13 +1,28 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import type * as THREE from 'three';
-import { Box, CheckCircle2, Compass, Layers, Sparkles, AlertCircle } from 'lucide-react';
+import {
+  Box,
+  CheckCircle2,
+  Compass,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Layers,
+  Sparkles,
+  AlertCircle,
+  X,
+} from 'lucide-react';
 import type { ApiConfigStatus, AppMode, PlateObject } from './types';
 import { fetchApiStatus } from './lib/apiClient';
 import {
+  clearUserApiKeys,
   loadStoredObjects,
+  loadUserApiKeys,
   loadViewerPrefs,
   saveStoredObjects,
+  saveUserApiKeys,
   saveViewerPrefs,
+  type UserApiKeys,
 } from './lib/storage';
 import { OrganicModePanel } from './components/OrganicModePanel';
 import { CadModePanel } from './components/CadModePanel';
@@ -31,6 +46,57 @@ export const App: React.FC = () => {
   const [storageWarning, setStorageWarning] = useState<boolean>(false);
   const objectsRef = useRef<PlateObject[]>([]);
   objectsRef.current = objects;
+
+  const [userKeys, setUserKeys] = useState<UserApiKeys>(() => loadUserApiKeys());
+  const [geminiDraft, setGeminiDraft] = useState<string>(userKeys.geminiApiKey);
+  const [hfDraft, setHfDraft] = useState<string>(userKeys.hfToken);
+  const [showSecrets, setShowSecrets] = useState<boolean>(false);
+  const keysDialogRef = useRef<HTMLDialogElement | null>(null);
+  const geminiInputId = useId();
+  const hfInputId = useId();
+
+  const hasBrowserGemini = Boolean(userKeys.geminiApiKey.trim());
+  const hasBrowserHf = Boolean(userKeys.hfToken.trim().startsWith('hf_'));
+
+  const effectiveApiStatus: ApiConfigStatus | null = apiStatus
+    ? {
+        ...apiStatus,
+        hasGeminiKey: hasBrowserGemini || apiStatus.hasGeminiKey,
+        hasHfToken: hasBrowserHf || apiStatus.hasHfToken,
+      }
+    : hasBrowserGemini || hasBrowserHf
+    ? {
+        hasGeminiKey: hasBrowserGemini,
+        hasHfToken: hasBrowserHf,
+        geminiModel: 'gemini-2.5-flash',
+      }
+    : null;
+
+  const openKeysDialog = () => {
+    setGeminiDraft(userKeys.geminiApiKey);
+    setHfDraft(userKeys.hfToken);
+    setShowSecrets(false);
+    keysDialogRef.current?.showModal();
+  };
+
+  const handleSaveKeys = (e: React.FormEvent) => {
+    e.preventDefault();
+    const next: UserApiKeys = {
+      geminiApiKey: geminiDraft.trim(),
+      hfToken: hfDraft.trim(),
+    };
+    saveUserApiKeys(next);
+    setUserKeys(next);
+    keysDialogRef.current?.close();
+  };
+
+  const handleClearKeys = () => {
+    clearUserApiKeys();
+    setUserKeys({ geminiApiKey: '', hfToken: '' });
+    setGeminiDraft('');
+    setHfDraft('');
+    keysDialogRef.current?.close();
+  };
 
   useEffect(() => {
     saveViewerPrefs({ mode });
@@ -206,7 +272,7 @@ export const App: React.FC = () => {
           </button>
         </nav>
 
-        {/* API Status Indicators */}
+        {/* API Status Indicators & Browser Key Config */}
         <div className="api-status-pills" aria-label="Stato configurazione API">
           {backendOffline ? (
             <span className="env-pill pill-err">
@@ -214,20 +280,38 @@ export const App: React.FC = () => {
             </span>
           ) : (
             <>
-              <span className={`env-pill ${apiStatus?.hasGeminiKey ? 'pill-ok' : 'pill-warn'}`}>
-                {apiStatus?.hasGeminiKey ? (
+              <span className={`env-pill ${effectiveApiStatus?.hasGeminiKey ? 'pill-ok' : 'pill-warn'}`}>
+                {effectiveApiStatus?.hasGeminiKey ? (
                   <CheckCircle2 size={13} aria-hidden="true" />
                 ) : (
                   <AlertCircle size={13} aria-hidden="true" />
                 )}
-                <span>Gemini API: {apiStatus?.hasGeminiKey ? 'Attiva' : 'Non configurata'}</span>
+                <span>
+                  Gemini API:{' '}
+                  {hasBrowserGemini
+                    ? 'Attiva (Browser)'
+                    : apiStatus?.hasGeminiKey
+                    ? 'Attiva (Server)'
+                    : 'Non configurata'}
+                </span>
               </span>
-              <span className={`env-pill ${apiStatus?.hasHfToken ? 'pill-ok' : 'pill-neutral'}`}>
+              <span className={`env-pill ${effectiveApiStatus?.hasHfToken ? 'pill-ok' : 'pill-neutral'}`}>
                 <Layers size={13} aria-hidden="true" />
-                <span>HF Token: {apiStatus?.hasHfToken ? 'Attivo' : 'Free Anonimo'}</span>
+                <span>
+                  HF Token:{' '}
+                  {hasBrowserHf
+                    ? 'Attivo (Browser)'
+                    : apiStatus?.hasHfToken
+                    ? 'Attivo (Server)'
+                    : 'Free Anonimo'}
+                </span>
               </span>
             </>
           )}
+          <button type="button" className="btn-api-keys" onClick={openKeysDialog}>
+            <KeyRound size={13} aria-hidden="true" />
+            <span>Chiavi API</span>
+          </button>
         </div>
       </header>
 
@@ -254,14 +338,14 @@ export const App: React.FC = () => {
 
           <div hidden={mode !== 'organic'}>
             <OrganicModePanel
-              apiStatus={apiStatus}
+              apiStatus={effectiveApiStatus}
               onModelGenerated={handleModelGenerated}
             />
           </div>
 
           <div hidden={mode !== 'cad'}>
             <CadModePanel
-              apiStatus={apiStatus}
+              apiStatus={effectiveApiStatus}
               onModelGenerated={handleModelGenerated}
             />
           </div>
@@ -280,6 +364,97 @@ export const App: React.FC = () => {
           onClearHistory={handleClearHistory}
         />
       </main>
+
+      <dialog
+        ref={keysDialogRef}
+        className="api-keys-dialog"
+        aria-labelledby="api-keys-dialog-title"
+        onClick={(e) => {
+          if (e.target === keysDialogRef.current) {
+            keysDialogRef.current.close();
+          }
+        }}
+      >
+        <form className="api-keys-form" onSubmit={handleSaveKeys}>
+          <div className="api-keys-dialog-header">
+            <h2 id="api-keys-dialog-title">Chiavi API personali (solo browser)</h2>
+            <button
+              type="button"
+              className="btn-dialog-close"
+              onClick={() => keysDialogRef.current?.close()}
+              aria-label="Chiudi finestra chiavi API"
+            >
+              <X size={16} aria-hidden="true" />
+            </button>
+          </div>
+
+          <p className="api-keys-note">
+            Le chiavi inserite qui vengono salvate esclusivamente nel <code>localStorage</code> del tuo browser
+            (sul tuo dispositivo) e inviate solo al momento della richiesta. Non vengono mai salvate sul server.
+          </p>
+
+          <div className="api-keys-field">
+            <label htmlFor={geminiInputId}>Gemini API Key (opzionale per CAD / Pre-check)</label>
+            <input
+              id={geminiInputId}
+              type={showSecrets ? 'text' : 'password'}
+              value={geminiDraft}
+              onChange={(e) => setGeminiDraft(e.target.value)}
+              placeholder="AIza..."
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </div>
+
+          <div className="api-keys-field">
+            <label htmlFor={hfInputId}>Hugging Face Token (opzionale, per più quota ZeroGPU)</label>
+            <input
+              id={hfInputId}
+              type={showSecrets ? 'text' : 'password'}
+              value={hfDraft}
+              onChange={(e) => setHfDraft(e.target.value)}
+              placeholder="hf_..."
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </div>
+
+          <div className="api-keys-toggle-row">
+            <button
+              type="button"
+              className="btn-secondary btn-compact"
+              onClick={() => setShowSecrets((v) => !v)}
+            >
+              {showSecrets ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
+              <span>{showSecrets ? 'Nascondi chiavi' : 'Mostra chiavi'}</span>
+            </button>
+          </div>
+
+          <div className="api-keys-dialog-actions">
+            {(hasBrowserGemini || hasBrowserHf) && (
+              <button
+                type="button"
+                className="btn-secondary btn-danger-outline"
+                onClick={handleClearKeys}
+              >
+                Cancella chiavi
+              </button>
+            )}
+            <div className="api-keys-actions-right">
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => keysDialogRef.current?.close()}
+              >
+                Annulla
+              </button>
+              <button type="submit" className="btn-primary">
+                Salva nel browser
+              </button>
+            </div>
+          </div>
+        </form>
+      </dialog>
     </div>
   );
 };

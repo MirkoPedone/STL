@@ -34,8 +34,8 @@ interface GradioEndpointSchema {
   returns?: GradioReturnInfo[];
 }
 
-function getCleanHfToken(): `hf_${string}` | undefined {
-  const raw = process.env.HF_TOKEN?.trim();
+function getCleanHfToken(tokenOverride?: string): `hf_${string}` | undefined {
+  const raw = tokenOverride?.trim() || process.env.HF_TOKEN?.trim();
   if (!raw) return undefined;
   if (raw.startsWith('hf_')) return raw as `hf_${string}`;
   return undefined;
@@ -173,8 +173,11 @@ function classifyEndpoints(
   };
 }
 
-export async function inspectHfSpace(spaceId: string): Promise<SpaceInspectionResult> {
-  const hfToken = getCleanHfToken();
+export async function inspectHfSpace(
+  spaceId: string,
+  hfTokenOverride?: string
+): Promise<SpaceInspectionResult> {
+  const hfToken = getCleanHfToken(hfTokenOverride);
   const cleanId = spaceId.trim().replace(/^https?:\/\/huggingface\.co\/spaces\//i, '').replace(/\/+$/, '');
 
   const hub = await fetchSpaceHubMetadata(cleanId, hfToken);
@@ -253,6 +256,7 @@ export interface Generate3DOptions {
   images: UploadedImageBuffer[];
   removeBackground: boolean;
   steps?: number;
+  hfTokenOverride?: string;
 }
 
 export interface ProgressNotification {
@@ -465,7 +469,7 @@ export async function generateOrganic3D(
   options: Generate3DOptions,
   onProgress: (info: ProgressNotification) => void
 ) {
-  const hfToken = getCleanHfToken();
+  const hfToken = getCleanHfToken(options.hfTokenOverride);
   const cleanId = options.spaceId.trim().replace(/^https?:\/\/huggingface\.co\/spaces\//i, '').replace(/\/+$/, '');
 
   onProgress({

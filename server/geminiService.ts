@@ -5,11 +5,11 @@ const jscad = (jscadModule as unknown as { default?: typeof jscadModule }).defau
 
 export const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
 
-function getGeminiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+function getGeminiClient(apiKeyOverride?: string): GoogleGenAI {
+  const apiKey = apiKeyOverride?.trim() || process.env.GEMINI_API_KEY?.trim();
   if (!apiKey || apiKey === 'inserisci_qui_la_tua_gemini_api_key') {
     throw new Error(
-      'GEMINI_API_KEY mancante o non configurata nel file .env. Ottieni una chiave gratuita su https://aistudio.google.com/apikey e riavvia il server.'
+      'GEMINI_API_KEY mancante. Inserisci la tua chiave in "Chiavi API" (salvata solo nel browser) oppure configurala nel file .env del server.'
     );
   }
   return new GoogleGenAI({ apiKey });
@@ -21,8 +21,8 @@ export interface UploadedImageBuffer {
   originalName: string;
 }
 
-export async function analyzePhotosFor3D(images: UploadedImageBuffer[]) {
-  const ai = getGeminiClient();
+export async function analyzePhotosFor3D(images: UploadedImageBuffer[], apiKeyOverride?: string) {
+  const ai = getGeminiClient(apiKeyOverride);
 
   const imageParts = images.map((img) => ({
     inlineData: {
@@ -182,10 +182,11 @@ export interface CadRequestPayload {
   history: Array<{ role: 'user' | 'assistant'; message: string }>;
   currentCode?: string;
   refinementPrompt?: string;
+  apiKeyOverride?: string;
 }
 
 export async function generateOrRefineCad(payload: CadRequestPayload) {
-  const ai = getGeminiClient();
+  const ai = getGeminiClient(payload.apiKeyOverride);
 
   const imageParts = payload.images.map((img) => ({
     inlineData: {
