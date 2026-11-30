@@ -17,6 +17,7 @@ import type {
   SpacePreset,
   UploadedPhoto,
 } from '../types';
+import { loadOrganicPrefs, saveOrganicPrefs } from '../lib/storage';
 import { PhotoDropzone } from './PhotoDropzone';
 import {
   inspectSpaceApi,
@@ -70,12 +71,31 @@ export const OrganicModePanel: React.FC<OrganicModePanelProps> = ({
   apiStatus,
   onModelGenerated,
 }) => {
+  const [initialOrganicPrefs] = useState(() => loadOrganicPrefs());
   const [photos, setPhotos] = useState<UploadedPhoto[]>([]);
-  const [selectedPreset, setSelectedPreset] = useState<string>('tencent/Hunyuan3D-2');
-  const [customSpaceId, setCustomSpaceId] = useState<string>('');
-  const [autoPrecheck, setAutoPrecheck] = useState<boolean>(false);
-  const [removeBackground, setRemoveBackground] = useState<boolean>(true);
-  const [steps, setSteps] = useState<number>(15);
+  const [selectedPreset, setSelectedPreset] = useState<string>(
+    initialOrganicPrefs?.selectedPreset ?? 'tencent/Hunyuan3D-2'
+  );
+  const [customSpaceId, setCustomSpaceId] = useState<string>(
+    initialOrganicPrefs?.customSpaceId ?? ''
+  );
+  const [autoPrecheck, setAutoPrecheck] = useState<boolean>(
+    initialOrganicPrefs?.autoPrecheck ?? false
+  );
+  const [removeBackground, setRemoveBackground] = useState<boolean>(
+    initialOrganicPrefs?.removeBackground ?? true
+  );
+  const [steps, setSteps] = useState<number>(initialOrganicPrefs?.steps ?? 15);
+
+  useEffect(() => {
+    saveOrganicPrefs({
+      selectedPreset,
+      customSpaceId,
+      autoPrecheck,
+      removeBackground,
+      steps,
+    });
+  }, [selectedPreset, customSpaceId, autoPrecheck, removeBackground, steps]);
 
   const [precheckLoading, setPrecheckLoading] = useState(false);
   const [precheckResult, setPrecheckResult] = useState<PrecheckResult | null>(null);

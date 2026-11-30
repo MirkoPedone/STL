@@ -1,3 +1,5 @@
+import type * as THREE from 'three';
+
 export type AppMode = 'organic' | 'cad';
 
 export interface UploadedPhoto {
@@ -112,4 +114,14 @@ export interface ApiConfigStatus {
   hasGeminiKey: boolean;
   hasHfToken: boolean;
   geminiModel: string;
+}
+
+export interface PlateObject {
+  id: string;
+  name: string;
+  sourceLabel: string | null;
+  geometry: THREE.BufferGeometry;
+  autoScaledNotice: boolean;
+  createdAt: number;
+  onPlate: boolean;
 }

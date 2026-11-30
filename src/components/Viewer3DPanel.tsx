@@ -5,22 +5,30 @@ import {
   ArrowDownToLine,
   Box,
   Download,
+  Eye,
+  EyeOff,
   FolderOpen,
   Grid3x3,
+  History,
   Maximize2,
+  Plus,
   RotateCw,
   Ruler,
+  Trash2,
   AlertTriangle,
   Info,
 } from 'lucide-react';
-import type { BoundingBoxMm, PrintBedPreset } from '../types';
+import type { BoundingBoxMm, PlateObject, PrintBedPreset } from '../types';
+import { loadViewerPrefs, saveViewerPrefs } from '../lib/storage';
 import {
   computeBoundingBoxMm,
+  createTestPrimitiveGeometry,
   exportGeometryAsBinaryStl,
   parse3DBufferToGeometry,
   placeGeometryOnBedAndCenter,
   rotateGeometry90Deg,
   scaleGeometryProportionally,
+  type TestPrimitiveKind,
 } from '../lib/meshUtils';
 
 const PRINT_BED_PRESETS: PrintBedPreset[] = [
@@ -130,20 +138,46 @@ function createBuildPlateGroup(widthMm: number, depthMm: number, exceedsBed: boo
 }
 
 export interface Viewer3DPanelProps {
-  geometry: THREE.BufferGeometry | null;
-  modelName: string;
-  modelSourceLabel: string | null;
-  autoScaledNotice: boolean;
-  onGeometryChange: (nextGeom: THREE.BufferGeometry, nextName?: string, nextSource?: string, clearNotice?: boolean) => void;
+  objects: PlateObject[];
+  selectedObjectId: string | null;
+  storageWarning?: boolean;
+  onAddObject: (
+    nextGeom: THREE.BufferGeometry,
+    nextName?: string,
+    nextSource?: string,
+    showAutoScaled?: boolean
+  ) => void;
+  onUpdateSelectedGeometry: (
+    nextGeom: THREE.BufferGeometry,
+    nextName?: string,
+    nextSource?: string,
+    clearNotice?: boolean
+  ) => void;
+  onSelectObject: (id: string | null) => void;
+  onToggleObjectOnPlate: (id: string) => void;
+  onDeleteObject: (id: string) => void;
+  onClearHistory: () => void;
 }
 
 export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
-  geometry,
-  modelName,
-  modelSourceLabel,
-  autoScaledNotice,
-  onGeometryChange,
+  objects,
+  selectedObjectId,
+  storageWarning = false,
+  onAddObject,
+  onUpdateSelectedGeometry,
+  onSelectObject,
+  onToggleObjectOnPlate,
+  onDeleteObject,
+  onClearHistory,
 }) => {
+  const [initialPrefs] = useState(() => loadViewerPrefs());
+  const selectedObject = objects.find((obj) => obj.id === selectedObjectId) ?? null;
+  const onPlateObjects = objects.filter((obj) => obj.onPlate);
+  const geometry = selectedObject?.onPlate ? selectedObject.geometry : null;
+  const modelName = selectedObject?.name ?? 'modello_3d';
+  const modelSourceLabel = selectedObject?.sourceLabel ?? null;
+  const autoScaledNotice = selectedObject?.autoScaledNotice ?? false;
+
   const containerRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -151,28 +185,47 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
-  const meshRef = useRef<THREE.Mesh | null>(null);
+  const meshesRef = useRef<Map<string, THREE.Mesh>>(new Map());
   const wireOverlayRef = useRef<THREE.Mesh | null>(null);
   const boxHelperRef = useRef<THREE.Box3Helper | null>(null);
   const plateGroupRef = useRef<THREE.Group | null>(null);
+  const onSelectObjectRef = useRef(onSelectObject);
+  onSelectObjectRef.current = onSelectObject;
+  const prevSelectedIdRef = useRef<string | null>(null);
 
-  const [wireframe, setWireframe] = useState(false);
-  const [showBounds, setShowBounds] = useState(true);
-  const [bedPresetId, setBedPresetId] = useState<string>('bambu-256');
-  const [bedWidth, setBedWidth] = useState<number>(256);
-  const [bedDepth, setBedDepth] = useState<number>(256);
+  const [wireframe, setWireframe] = useState(initialPrefs.wireframe);
+  const [showBounds, setShowBounds] = useState(initialPrefs.showBounds);
+  const [historyOpen, setHistoryOpen] = useState(initialPrefs.historyOpen);
+  const [bedPresetId, setBedPresetId] = useState<string>(initialPrefs.bedPresetId);
+  const [bedWidth, setBedWidth] = useState<number>(initialPrefs.bedWidth);
+  const [bedDepth, setBedDepth] = useState<number>(initialPrefs.bedDepth);
 
   const [bbox, setBbox] = useState<BoundingBoxMm | null>(null);
-  const [scaleAxis, setScaleAxis] = useState<'x' | 'y' | 'z' | 'max'>('max');
+  const [scaleAxis, setScaleAxis] = useState<'x' | 'y' | 'z' | 'max'>(initialPrefs.scaleAxis);
+
+  useEffect(() => {
+    saveViewerPrefs({
+      bedPresetId,
+      bedWidth,
+      bedDepth,
+      wireframe,
+      showBounds,
+      historyOpen,
+      scaleAxis,
+    });
+  }, [bedPresetId, bedWidth, bedDepth, wireframe, showBounds, historyOpen, scaleAxis]);
   const [targetMmInput, setTargetMmInput] = useState<string>('80');
   const [exportName, setExportName] = useState<string>(modelName || 'modello_3d');
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [localLoadError, setLocalLoadError] = useState<string | null>(null);
+  const [primitiveKind, setPrimitiveKind] = useState<TestPrimitiveKind>('cube');
 
   const bedSelectId = useId();
+  const primitiveSelectId = useId();
   const scaleAxisId = useId();
   const scaleValueId = useId();
   const exportNameId = useId();
+  const historyPanelId = useId();
 
   useEffect(() => {
     if (modelName) {
@@ -284,9 +337,49 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
     });
     observer.observe(container);
 
+    // Click-to-select object on the print bed (distinguishing click from orbit drag)
+    const raycaster = new THREE.Raycaster();
+    const pointerNdc = new THREE.Vector2();
+    let pointerDownPos: { x: number; y: number } | null = null;
+
+    const handlePointerDown = (e: PointerEvent) => {
+      if (e.button === 0) {
+        pointerDownPos = { x: e.clientX, y: e.clientY };
+      }
+    };
+
+    const handlePointerUp = (e: PointerEvent) => {
+      if (e.button !== 0 || !pointerDownPos) return;
+      const dist = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
+      pointerDownPos = null;
+      if (dist > 5) return;
+
+      const rect = renderer.domElement.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+
+      raycaster.setFromCamera(pointerNdc, camera);
+      const meshes = Array.from(meshesRef.current.values());
+      const hits = raycaster.intersectObjects(meshes, false);
+      if (hits.length > 0) {
+        const hitId = hits[0].object.userData.objectId;
+        if (typeof hitId === 'string') {
+          onSelectObjectRef.current(hitId);
+        }
+      } else {
+        onSelectObjectRef.current(null);
+      }
+    };
+
+    renderer.domElement.addEventListener('pointerdown', handlePointerDown);
+    renderer.domElement.addEventListener('pointerup', handlePointerUp);
+
     return () => {
       cancelAnimationFrame(animId);
       observer.disconnect();
+      renderer.domElement.removeEventListener('pointerdown', handlePointerDown);
+      renderer.domElement.removeEventListener('pointerup', handlePointerUp);
       controls.dispose();
       renderer.dispose();
     };
@@ -308,16 +401,17 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
     plateGroupRef.current = nextPlate;
   }, [bedWidth, bedDepth, exceedsBed]);
 
-  // Sync active geometry into Three.js scene & recalculate bounding box
+  // Sync all on-plate objects into Three.js scene & recalculate bounding box for selected object
   useEffect(() => {
     const scene = sceneRef.current;
     if (!scene) return;
 
-    if (meshRef.current) {
-      scene.remove(meshRef.current);
-      (meshRef.current.material as THREE.Material).dispose();
-      meshRef.current = null;
+    for (const mesh of meshesRef.current.values()) {
+      scene.remove(mesh);
+      (mesh.material as THREE.Material).dispose();
     }
+    meshesRef.current.clear();
+
     if (wireOverlayRef.current) {
       scene.remove(wireOverlayRef.current);
       (wireOverlayRef.current.material as THREE.Material).dispose();
@@ -328,25 +422,32 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
       boxHelperRef.current = null;
     }
 
-    if (!geometry) {
-      setBbox(null);
-      return;
+    for (const obj of onPlateObjects) {
+      const isSelected = obj.id === selectedObjectId;
+      const material = new THREE.MeshStandardMaterial({
+        color: isSelected ? 0x38bdf8 : 0x64748b,
+        roughness: isSelected ? 0.42 : 0.55,
+        metalness: 0.12,
+        flatShading: false,
+        side: THREE.DoubleSide,
+        transparent: isSelected ? wireframe : false,
+        opacity: isSelected && wireframe ? 0.32 : 1.0,
+        polygonOffset: true,
+        polygonOffsetFactor: 1,
+        polygonOffsetUnits: 1,
+      });
+
+      const mesh = new THREE.Mesh(obj.geometry, material);
+      mesh.userData.objectId = obj.id;
+      scene.add(mesh);
+      meshesRef.current.set(obj.id, mesh);
     }
 
-    const material = new THREE.MeshStandardMaterial({
-      color: 0x38bdf8,
-      roughness: 0.42,
-      metalness: 0.12,
-      flatShading: false,
-      side: THREE.DoubleSide,
-      polygonOffset: true,
-      polygonOffsetFactor: 1,
-      polygonOffsetUnits: 1,
-    });
-
-    const mesh = new THREE.Mesh(geometry, material);
-    scene.add(mesh);
-    meshRef.current = mesh;
+    if (!geometry) {
+      setBbox(null);
+      prevSelectedIdRef.current = selectedObjectId;
+      return;
+    }
 
     const wireMat = new THREE.MeshBasicMaterial({
       color: 0x082f49,
@@ -383,22 +484,28 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
       boxHelperRef.current = boxHelper;
     }
 
-    fitCameraToModel(geometry);
+    if (prevSelectedIdRef.current !== selectedObjectId) {
+      fitCameraToModel(geometry);
+      prevSelectedIdRef.current = selectedObjectId;
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [geometry]);
+  }, [objects, selectedObjectId]);
 
   // Toggle wireframe & bounding box visibility without resetting camera
   useEffect(() => {
     if (wireOverlayRef.current) {
       wireOverlayRef.current.visible = wireframe;
     }
-    if (meshRef.current) {
-      const mat = meshRef.current.material as THREE.MeshStandardMaterial;
-      mat.transparent = wireframe;
-      mat.opacity = wireframe ? 0.32 : 1.0;
-      mat.needsUpdate = true;
+    if (selectedObjectId) {
+      const selectedMesh = meshesRef.current.get(selectedObjectId);
+      if (selectedMesh) {
+        const mat = selectedMesh.material as THREE.MeshStandardMaterial;
+        mat.transparent = wireframe;
+        mat.opacity = wireframe ? 0.32 : 1.0;
+        mat.needsUpdate = true;
+      }
     }
-  }, [wireframe]);
+  }, [wireframe, selectedObjectId]);
 
   useEffect(() => {
     if (boxHelperRef.current) {
@@ -437,21 +544,21 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
 
     const cloned = geometry.clone();
     scaleGeometryProportionally(cloned, scaleAxis, parsed);
-    onGeometryChange(cloned, undefined, undefined, true);
+    onUpdateSelectedGeometry(cloned, undefined, undefined, true);
   };
 
   const handlePlaceOnBed = () => {
     if (!geometry) return;
     const cloned = geometry.clone();
     placeGeometryOnBedAndCenter(cloned);
-    onGeometryChange(cloned);
+    onUpdateSelectedGeometry(cloned);
   };
 
   const handleRotate90 = (axis: 'x' | 'y' | 'z') => {
     if (!geometry) return;
     const cloned = geometry.clone();
     rotateGeometry90Deg(cloned, axis);
-    onGeometryChange(cloned);
+    onUpdateSelectedGeometry(cloned);
   };
 
   const handleLocal3DFile = async (file: File) => {
@@ -478,19 +585,37 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
           ? { autoScaleTinyModelsToMm: 80 }
           : undefined
       );
-      onGeometryChange(
+      onAddObject(
         loadedGeom,
         file.name.replace(/\.(stl|glb|gltf|obj|ply)$/i, ''),
         `File locale (${file.name})`,
-        !autoScaledFromNormalized
+        autoScaledFromNormalized
       );
     } catch (err) {
       setLocalLoadError(err instanceof Error ? err.message : 'Impossibile leggere il file 3D selezionato.');
     }
   };
 
+  const handleAddTestPrimitive = () => {
+    const { geometry: primGeom, defaultName, label } = createTestPrimitiveGeometry(primitiveKind);
+    onAddObject(primGeom, defaultName, `Forma test (${label})`, false);
+  };
+
+  const handleViewerKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if ((e.key === 'Delete' || e.key === 'Backspace') && selectedObject) {
+      e.preventDefault();
+      onDeleteObject(selectedObject.id);
+    }
+  };
+
   return (
-    <section className="viewer-section" aria-label="Viewer 3D e preparazione stampa">
+    <section
+      className="viewer-section"
+      aria-label="Viewer 3D e preparazione stampa"
+      onKeyDown={handleViewerKeyDown}
+    >
       {/* Top Viewport Header & Controls */}
       <div className="viewer-toolbar">
         <div className="viewer-toolbar-group">
@@ -567,6 +692,28 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
             <span>Inquadra</span>
           </button>
 
+          <button
+            type="button"
+            className="btn-tool btn-tool-danger"
+            onClick={() => selectedObject && onDeleteObject(selectedObject.id)}
+            disabled={!selectedObject}
+            aria-label={selectedObject ? `Elimina ${selectedObject.name}` : 'Elimina oggetto selezionato'}
+          >
+            <Trash2 size={15} aria-hidden="true" />
+            <span>Elimina</span>
+          </button>
+
+          <button
+            type="button"
+            className={`btn-tool ${historyOpen ? 'active' : ''}`}
+            aria-expanded={historyOpen}
+            aria-controls={historyPanelId}
+            onClick={() => setHistoryOpen((v) => !v)}
+          >
+            <History size={15} aria-hidden="true" />
+            <span>Storico ({objects.length})</span>
+          </button>
+
           <input
             ref={fileInputRef}
             type="file"
@@ -586,59 +733,192 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
             <FolderOpen size={15} aria-hidden="true" />
             <span>Apri .GLB / .STL</span>
           </button>
+
+          <div className="primitive-quick-add">
+            <label htmlFor={primitiveSelectId} className="visually-hidden">
+              Forma semplice di test
+            </label>
+            <select
+              id={primitiveSelectId}
+              className="toolbar-select"
+              value={primitiveKind}
+              onChange={(e) => setPrimitiveKind(e.target.value as TestPrimitiveKind)}
+            >
+              <option value="cube">Cubo 30 mm</option>
+              <option value="cylinder">Cilindro 30×35 mm</option>
+              <option value="sphere">Sfera Ø36 mm</option>
+              <option value="cone">Cono 36×35 mm</option>
+              <option value="torus">Anello 42×10 mm</option>
+            </select>
+            <button
+              type="button"
+              className="btn-tool btn-tool-import"
+              onClick={handleAddTestPrimitive}
+            >
+              <Plus size={15} aria-hidden="true" />
+              <span>Aggiungi forma</span>
+            </button>
+          </div>
         </div>
       </div>
 
-      {/* 3D Canvas Viewport */}
-      <div
-        className={`canvas-wrapper ${isDraggingFile ? 'dragging-over' : ''}`}
-        onDragOver={(e) => {
-          e.preventDefault();
-          setIsDraggingFile(true);
-        }}
-        onDragLeave={() => setIsDraggingFile(false)}
-        onDrop={(e) => {
-          e.preventDefault();
-          setIsDraggingFile(false);
-          const f = e.dataTransfer.files?.[0];
-          if (f) handleLocal3DFile(f);
-        }}
-      >
-        <div ref={containerRef} className="three-canvas-host" />
+      {/* 3D Canvas Viewport + History Drawer */}
+      <div className="viewer-stage">
+        <div
+          className={`canvas-wrapper ${isDraggingFile ? 'dragging-over' : ''}`}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setIsDraggingFile(true);
+          }}
+          onDragLeave={() => setIsDraggingFile(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setIsDraggingFile(false);
+            const f = e.dataTransfer.files?.[0];
+            if (f) handleLocal3DFile(f);
+          }}
+        >
+          <div ref={containerRef} className="three-canvas-host" />
 
-        {/* Empty state overlay */}
-        {!geometry && (
-          <div className="canvas-empty-overlay">
-            <Box size={36} strokeWidth={1.4} aria-hidden="true" />
-            <p className="empty-title">Nessun modello sul piatto ({bedWidth} × {bedDepth} mm)</p>
-            <p className="empty-sub">
-              Genera un modello dal pannello a sinistra oppure trascina qui un file <code>.glb</code> o <code>.stl</code> locale per verificare quote ed esportazione.
-            </p>
+          {/* Empty state overlay */}
+          {onPlateObjects.length === 0 && (
+            <div className="canvas-empty-overlay">
+              <Box size={36} strokeWidth={1.4} aria-hidden="true" />
+              <p className="empty-title">Nessun modello sul piatto ({bedWidth} × {bedDepth} mm)</p>
+              <p className="empty-sub">
+                Genera un modello dal pannello a sinistra, ripristina un oggetto dallo storico oppure trascina qui un file <code>.glb</code> o <code>.stl</code> locale.
+              </p>
+            </div>
+          )}
+
+          {/* Source & Axis Legend HUD */}
+          <div className="canvas-hud-top-left">
+            {modelSourceLabel && <span className="hud-badge">{modelSourceLabel}</span>}
+            {!selectedObject && onPlateObjects.length > 0 && (
+              <span className="hud-badge hud-badge-hint">
+                Clicca un oggetto sul piatto o dallo storico per selezionarlo
+              </span>
+            )}
+            <span className="hud-axes-legend">
+              <span className="axis-x">X Larghezza</span> · <span className="axis-y">Y Profondità</span> ·{' '}
+              <span className="axis-z">Z Altezza</span> (griglia 10/50 mm)
+            </span>
           </div>
-        )}
 
-        {/* Source & Axis Legend HUD */}
-        <div className="canvas-hud-top-left">
-          {modelSourceLabel && <span className="hud-badge">{modelSourceLabel}</span>}
-          <span className="hud-axes-legend">
-            <span className="axis-x">X Larghezza</span> · <span className="axis-y">Y Profondità</span> ·{' '}
-            <span className="axis-z">Z Altezza</span> (griglia 10/50 mm)
-          </span>
+          {/* Quick 90 deg Orientation & Delete Controls */}
+          {geometry && selectedObject && (
+            <div className="canvas-hud-bottom-left" role="group" aria-label="Azioni rapide oggetto selezionato">
+              <button type="button" className="btn-hud" onClick={() => handleRotate90('x')}>
+                <RotateCw size={13} aria-hidden="true" /> Ruota X 90°
+              </button>
+              <button type="button" className="btn-hud" onClick={() => handleRotate90('y')}>
+                <RotateCw size={13} aria-hidden="true" /> Ruota Y 90°
+              </button>
+              <button type="button" className="btn-hud" onClick={() => handleRotate90('z')}>
+                <RotateCw size={13} aria-hidden="true" /> Ruota Z 90°
+              </button>
+              <button
+                type="button"
+                className="btn-hud btn-hud-danger"
+                onClick={() => onDeleteObject(selectedObject.id)}
+              >
+                <Trash2 size={13} aria-hidden="true" /> Elimina
+              </button>
+            </div>
+          )}
         </div>
 
-        {/* Quick 90 deg Orientation Controls */}
-        {geometry && (
-          <div className="canvas-hud-bottom-left" role="group" aria-label="Rotazione rapida modello di 90 gradi">
-            <button type="button" className="btn-hud" onClick={() => handleRotate90('x')}>
-              <RotateCw size={13} aria-hidden="true" /> Ruota X 90°
-            </button>
-            <button type="button" className="btn-hud" onClick={() => handleRotate90('y')}>
-              <RotateCw size={13} aria-hidden="true" /> Ruota Y 90°
-            </button>
-            <button type="button" className="btn-hud" onClick={() => handleRotate90('z')}>
-              <RotateCw size={13} aria-hidden="true" /> Ruota Z 90°
-            </button>
-          </div>
+        {historyOpen && (
+          <aside id={historyPanelId} className="history-drawer" aria-label="Storico modelli 3D">
+            <div className="history-drawer-header">
+              <h3>Storico ({objects.length})</h3>
+              {objects.length > 0 && (
+                <button
+                  type="button"
+                  className="btn-history-clear"
+                  onClick={onClearHistory}
+                >
+                  Svuota
+                </button>
+              )}
+            </div>
+
+            {objects.length === 0 ? (
+              <p className="history-empty">
+                Nessun modello in storico. Gli oggetti generati o caricati appariranno qui.
+              </p>
+            ) : (
+              <ul className="history-list">
+                {objects.map((obj) => {
+                  const isSelected = obj.id === selectedObjectId;
+                  const dims = computeBoundingBoxMm(obj.geometry);
+                  const timeStr = new Date(obj.createdAt).toLocaleTimeString('it-IT', {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  });
+
+                  return (
+                    <li
+                      key={obj.id}
+                      className={`history-item ${isSelected ? 'selected' : ''} ${!obj.onPlate ? 'off-plate' : ''}`}
+                    >
+                      <button
+                        type="button"
+                        className="history-item-select"
+                        aria-pressed={isSelected}
+                        onClick={() => onSelectObject(obj.id)}
+                      >
+                        <span className="history-item-title-row">
+                          <span className="history-item-name">{obj.name}</span>
+                          <span className="history-item-time">{timeStr}</span>
+                        </span>
+                        {obj.sourceLabel && (
+                          <span className="history-item-source">{obj.sourceLabel}</span>
+                        )}
+                        <span className="history-item-meta">
+                          <span>
+                            {dims.x.toFixed(1)} × {dims.y.toFixed(1)} × {dims.z.toFixed(1)} mm
+                          </span>
+                          <span className={`history-plate-tag ${obj.onPlate ? 'on' : 'off'}`}>
+                            {obj.onPlate ? 'Sul piatto' : 'Nascosto'}
+                          </span>
+                        </span>
+                      </button>
+
+                      <div className="history-item-actions">
+                        <button
+                          type="button"
+                          className="btn-history-icon"
+                          onClick={() => onToggleObjectOnPlate(obj.id)}
+                          aria-label={
+                            obj.onPlate
+                              ? `Rimuovi ${obj.name} dal piatto`
+                              : `Rimetti ${obj.name} sul piatto`
+                          }
+                          title={obj.onPlate ? 'Nascondi dal piatto' : 'Mostra sul piatto'}
+                        >
+                          {obj.onPlate ? (
+                            <Eye size={14} aria-hidden="true" />
+                          ) : (
+                            <EyeOff size={14} aria-hidden="true" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-history-icon btn-history-delete"
+                          onClick={() => onDeleteObject(obj.id)}
+                          aria-label={`Elimina ${obj.name}`}
+                          title="Elimina dallo storico"
+                        >
+                          <Trash2 size={14} aria-hidden="true" />
+                        </button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </aside>
         )}
       </div>
 
@@ -646,6 +926,15 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
         <div className="status-banner status-error" role="alert">
           <AlertTriangle size={16} aria-hidden="true" />
           <span>{localLoadError}</span>
+        </div>
+      )}
+
+      {storageWarning && (
+        <div className="status-banner status-warning" role="status">
+          <AlertTriangle size={16} aria-hidden="true" />
+          <span>
+            Spazio <code>localStorage</code> insufficiente per salvare tutti i modelli 3D tra una sessione e l'altra: i modelli più vecchi potrebbero non essere ripristinati al ricaricamento.
+          </span>
         </div>
       )}
 

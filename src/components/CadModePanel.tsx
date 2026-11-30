@@ -1,4 +1,4 @@
-import React, { useId, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import type * as THREE from 'three';
 import {
   AlertCircle,
@@ -20,6 +20,7 @@ import type {
 import { PhotoDropzone } from './PhotoDropzone';
 import { generateOrRefineCadApi } from '../lib/apiClient';
 import { executeJscadToGeometry } from '../lib/jscadRunner';
+import { loadCadSession, saveCadSession } from '../lib/storage';
 
 const QUICK_REFINEMENTS = [
   'Allarga tutti i fori di +1 mm',
@@ -42,23 +43,38 @@ export const CadModePanel: React.FC<CadModePanelProps> = ({
   apiStatus,
   onModelGenerated,
 }) => {
+  const [initialCadSession] = useState(() => loadCadSession());
   const [photos, setPhotos] = useState<UploadedPhoto[]>([]);
-  const [description, setDescription] = useState<string>('');
-  const [measurements, setMeasurements] = useState<CadMeasurement[]>([
-    { id: 'm1', label: 'Lunghezza totale', valueMm: '60' },
-    { id: 'm2', label: 'Larghezza', valueMm: '35' },
-    { id: 'm3', label: 'Spessore parete', valueMm: '4' },
-  ]);
+  const [description, setDescription] = useState<string>(initialCadSession?.description ?? '');
+  const [measurements, setMeasurements] = useState<CadMeasurement[]>(
+    initialCadSession?.measurements && initialCadSession.measurements.length > 0
+      ? initialCadSession.measurements
+      : [
+          { id: 'm1', label: 'Lunghezza totale', valueMm: '60' },
+          { id: 'm2', label: 'Larghezza', valueMm: '35' },
+          { id: 'm3', label: 'Spessore parete', valueMm: '4' },
+        ]
+  );
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [currentCode, setCurrentCode] = useState<string>('');
-  const [editableCode, setEditableCode] = useState<string>('');
+  const [currentCode, setCurrentCode] = useState<string>(initialCadSession?.currentCode ?? '');
+  const [editableCode, setEditableCode] = useState<string>(initialCadSession?.currentCode ?? '');
   const [isEditingCode, setIsEditingCode] = useState<boolean>(false);
-  const [parameters, setParameters] = useState<CadParameter[]>([]);
-  const [chatHistory, setChatHistory] = useState<CadChatTurn[]>([]);
+  const [parameters, setParameters] = useState<CadParameter[]>(initialCadSession?.parameters ?? []);
+  const [chatHistory, setChatHistory] = useState<CadChatTurn[]>(initialCadSession?.chatHistory ?? []);
   const [chatInput, setChatInput] = useState<string>('');
+
+  useEffect(() => {
+    saveCadSession({
+      description,
+      measurements,
+      currentCode,
+      parameters,
+      chatHistory,
+    });
+  }, [description, measurements, currentCode, parameters, chatHistory]);
 
   const chatFormRef = useRef<HTMLFormElement | null>(null);
   const lastCompositionEndRef = useRef<number | null>(null);

@@ -249,6 +249,54 @@ export function exportGeometryAsBinaryStl(geometry: THREE.BufferGeometry, baseNa
   exportGeom.dispose();
 }
 
+export type TestPrimitiveKind = 'cube' | 'cylinder' | 'sphere' | 'cone' | 'torus';
+
+export function createTestPrimitiveGeometry(kind: TestPrimitiveKind): {
+  geometry: THREE.BufferGeometry;
+  defaultName: string;
+  label: string;
+} {
+  let raw: THREE.BufferGeometry;
+  let defaultName: string;
+  let label: string;
+
+  switch (kind) {
+    case 'cylinder':
+      raw = new THREE.CylinderGeometry(15, 15, 35, 36);
+      raw.rotateX(Math.PI / 2);
+      defaultName = 'cilindro_test';
+      label = 'Cilindro 30×35 mm';
+      break;
+    case 'sphere':
+      raw = new THREE.SphereGeometry(18, 36, 24);
+      defaultName = 'sfera_test';
+      label = 'Sfera Ø36 mm';
+      break;
+    case 'cone':
+      raw = new THREE.ConeGeometry(18, 35, 36);
+      raw.rotateX(Math.PI / 2);
+      defaultName = 'cono_test';
+      label = 'Cono 36×35 mm';
+      break;
+    case 'torus':
+      raw = new THREE.TorusGeometry(16, 5, 24, 48);
+      defaultName = 'anello_test';
+      label = 'Anello 42×10 mm';
+      break;
+    case 'cube':
+    default:
+      raw = new THREE.BoxGeometry(30, 30, 30);
+      defaultName = 'cubo_test';
+      label = 'Cubo 30 mm';
+      break;
+  }
+
+  const clean = normalizeGeometryForMerge(raw);
+  raw.dispose();
+  placeGeometryOnBedAndCenter(clean);
+  return { geometry: clean, defaultName, label };
+}
+
 export function base64ToArrayBuffer(base64: string): ArrayBuffer {
   const binaryString = window.atob(base64);
   const len = binaryString.length;

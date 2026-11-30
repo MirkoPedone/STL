@@ -1,21 +1,53 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type * as THREE from 'three';
 import { Box, CheckCircle2, Compass, Layers, Sparkles, AlertCircle } from 'lucide-react';
-import type { ApiConfigStatus, AppMode } from './types';
+import type { ApiConfigStatus, AppMode, PlateObject } from './types';
 import { fetchApiStatus } from './lib/apiClient';
+import {
+  loadStoredObjects,
+  loadViewerPrefs,
+  saveStoredObjects,
+  saveViewerPrefs,
+} from './lib/storage';
 import { OrganicModePanel } from './components/OrganicModePanel';
 import { CadModePanel } from './components/CadModePanel';
 import { Viewer3DPanel } from './components/Viewer3DPanel';
 
+function createObjectId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `obj-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
 export const App: React.FC = () => {
-  const [mode, setMode] = useState<AppMode>('organic');
+  const [mode, setMode] = useState<AppMode>(() => loadViewerPrefs().mode);
   const [apiStatus, setApiStatus] = useState<ApiConfigStatus | null>(null);
   const [backendOffline, setBackendOffline] = useState<boolean>(false);
 
-  const [activeGeometry, setActiveGeometry] = useState<THREE.BufferGeometry | null>(null);
-  const [modelName, setModelName] = useState<string>('modello_3d');
-  const [modelSourceLabel, setModelSourceLabel] = useState<string | null>(null);
-  const [autoScaledNotice, setAutoScaledNotice] = useState<boolean>(false);
+  const [initialStore] = useState(() => loadStoredObjects());
+  const [objects, setObjects] = useState<PlateObject[]>(initialStore.objects);
+  const [selectedObjectId, setSelectedObjectId] = useState<string | null>(initialStore.selectedObjectId);
+  const [storageWarning, setStorageWarning] = useState<boolean>(false);
+  const objectsRef = useRef<PlateObject[]>([]);
+  objectsRef.current = objects;
+
+  useEffect(() => {
+    saveViewerPrefs({ mode });
+  }, [mode]);
+
+  useEffect(() => {
+    const savedAll = saveStoredObjects(objects, selectedObjectId);
+    setStorageWarning(!savedAll && objects.length > 0);
+  }, [objects, selectedObjectId]);
+
+  useEffect(() => {
+    return () => {
+      for (const obj of objectsRef.current) {
+        obj.geometry.dispose();
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let mounted = true;
@@ -34,38 +66,111 @@ export const App: React.FC = () => {
     };
   }, []);
 
+  const addPlateObject = (
+    nextGeom: THREE.BufferGeometry,
+    nextName?: string,
+    nextSource?: string,
+    showAutoScaled?: boolean
+  ) => {
+    const newObj: PlateObject = {
+      id: createObjectId(),
+      name: nextName || 'modello_3d',
+      sourceLabel: nextSource ?? null,
+      geometry: nextGeom,
+      autoScaledNotice: Boolean(showAutoScaled),
+      createdAt: Date.now(),
+      onPlate: true,
+    };
+    setObjects((prev) => [newObj, ...prev]);
+    setSelectedObjectId(newObj.id);
+  };
+
   const handleModelGenerated = (
     nextGeom: THREE.BufferGeometry,
     nextName?: string,
     nextSource?: string,
     showAutoScaled?: boolean
   ) => {
-    setActiveGeometry((prev) => {
-      if (prev && prev !== nextGeom) {
-        prev.dispose();
-      }
-      return nextGeom;
-    });
-    if (nextName) setModelName(nextName);
-    if (nextSource !== undefined) setModelSourceLabel(nextSource);
-    if (showAutoScaled !== undefined) setAutoScaledNotice(showAutoScaled);
+    addPlateObject(nextGeom, nextName, nextSource, showAutoScaled);
   };
 
-  const handleViewerGeometryChange = (
+  const handleUpdateSelectedGeometry = (
     nextGeom: THREE.BufferGeometry,
     nextName?: string,
     nextSource?: string,
     clearNotice?: boolean
   ) => {
-    setActiveGeometry((prev) => {
-      if (prev && prev !== nextGeom) {
-        prev.dispose();
-      }
-      return nextGeom;
-    });
-    if (nextName) setModelName(nextName);
-    if (nextSource) setModelSourceLabel(nextSource);
-    if (clearNotice) setAutoScaledNotice(false);
+    if (!selectedObjectId) {
+      addPlateObject(nextGeom, nextName, nextSource, clearNotice === false);
+      return;
+    }
+
+    setObjects((prev) =>
+      prev.map((obj) => {
+        if (obj.id !== selectedObjectId) return obj;
+        if (obj.geometry !== nextGeom) {
+          obj.geometry.dispose();
+        }
+        return {
+          ...obj,
+          geometry: nextGeom,
+          name: nextName ?? obj.name,
+          sourceLabel: nextSource ?? obj.sourceLabel,
+          autoScaledNotice: clearNotice ? false : obj.autoScaledNotice,
+          onPlate: true,
+        };
+      })
+    );
+  };
+
+  const handleSelectObject = (id: string | null) => {
+    if (!id) {
+      setSelectedObjectId(null);
+      return;
+    }
+    setObjects((prev) =>
+      prev.map((obj) => (obj.id === id && !obj.onPlate ? { ...obj, onPlate: true } : obj))
+    );
+    setSelectedObjectId(id);
+  };
+
+  const handleToggleObjectOnPlate = (id: string) => {
+    let nextSelected: string | null = selectedObjectId;
+    setObjects((prev) =>
+      prev.map((obj) => {
+        if (obj.id !== id) return obj;
+        const nextOnPlate = !obj.onPlate;
+        if (!nextOnPlate && selectedObjectId === id) {
+          const fallback = prev.find((other) => other.id !== id && other.onPlate);
+          nextSelected = fallback ? fallback.id : null;
+        } else if (nextOnPlate) {
+          nextSelected = id;
+        }
+        return { ...obj, onPlate: nextOnPlate };
+      })
+    );
+    setSelectedObjectId(nextSelected);
+  };
+
+  const handleDeleteObject = (id: string) => {
+    const target = objects.find((obj) => obj.id === id);
+    if (target) {
+      target.geometry.dispose();
+    }
+    const remaining = objects.filter((obj) => obj.id !== id);
+    setObjects(remaining);
+    if (selectedObjectId === id) {
+      const nextOnPlate = remaining.find((obj) => obj.onPlate);
+      setSelectedObjectId(nextOnPlate ? nextOnPlate.id : null);
+    }
+  };
+
+  const handleClearHistory = () => {
+    for (const obj of objects) {
+      obj.geometry.dispose();
+    }
+    setObjects([]);
+    setSelectedObjectId(null);
   };
 
   return (
@@ -164,11 +269,15 @@ export const App: React.FC = () => {
 
         {/* Right 3D Print Plate & STL Export Area */}
         <Viewer3DPanel
-          geometry={activeGeometry}
-          modelName={modelName}
-          modelSourceLabel={modelSourceLabel}
-          autoScaledNotice={autoScaledNotice}
-          onGeometryChange={handleViewerGeometryChange}
+          objects={objects}
+          selectedObjectId={selectedObjectId}
+          storageWarning={storageWarning}
+          onAddObject={addPlateObject}
+          onUpdateSelectedGeometry={handleUpdateSelectedGeometry}
+          onSelectObject={handleSelectObject}
+          onToggleObjectOnPlate={handleToggleObjectOnPlate}
+          onDeleteObject={handleDeleteObject}
+          onClearHistory={handleClearHistory}
         />
       </main>
     </div>
