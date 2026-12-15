@@ -1,5 +1,5 @@
 import React, { useId, useRef, useState } from 'react';
-import { ImagePlus, Trash2 } from 'lucide-react';
+import { AlertCircle, ImagePlus, Loader2, Sparkles, Trash2 } from 'lucide-react';
 import type { UploadedPhoto } from '../types';
 
 interface PhotoDropzoneProps {
@@ -10,6 +10,12 @@ interface PhotoDropzoneProps {
   showViewRoles?: boolean;
   onAddFiles: (files: File[]) => void;
   onRemovePhoto: (id: string) => void;
+  onGenerateMissingViews?: () => void;
+  generatingViews?: boolean;
+  generateViewsDisabled?: boolean;
+  generateViewsLabel?: string;
+  generateViewsError?: string | null;
+  generateViewsNotice?: string | null;
 }
 
 const VIEW_LABELS = ['Fronte', 'Retro', 'Sinistra', 'Destra'];
@@ -22,6 +28,12 @@ export const PhotoDropzone: React.FC<PhotoDropzoneProps> = ({
   showViewRoles = false,
   onAddFiles,
   onRemovePhoto,
+  onGenerateMissingViews,
+  generatingViews = false,
+  generateViewsDisabled = false,
+  generateViewsLabel,
+  generateViewsError = null,
+  generateViewsNotice = null,
 }) => {
   const inputId = useId();
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -106,6 +118,51 @@ export const PhotoDropzone: React.FC<PhotoDropzoneProps> = ({
             </li>
           ))}
         </ul>
+      )}
+
+      {onGenerateMissingViews && photos.length > 0 && photos.length < maxPhotos && (
+        <div className="generate-views-bar">
+          <button
+            type="button"
+            className="btn-secondary btn-generate-views"
+            disabled={generatingViews || generateViewsDisabled}
+            onClick={onGenerateMissingViews}
+          >
+            {generatingViews ? (
+              <>
+                <Loader2 size={14} className="spin-icon" aria-hidden="true" />
+                <span>Generazione angolazioni con Gemini...</span>
+              </>
+            ) : (
+              <>
+                <Sparkles size={14} aria-hidden="true" />
+                <span>
+                  {generateViewsLabel ||
+                    `Genera le ${maxPhotos - photos.length} angolazioni mancanti con Gemini`}
+                </span>
+              </>
+            )}
+          </button>
+          {generateViewsDisabled && !generatingViews && (
+            <span className="field-hint">
+              Configura la Gemini API Key (in alto a destra) per generare le altre angolazioni.
+            </span>
+          )}
+        </div>
+      )}
+
+      {generateViewsError && (
+        <div className="inline-callout callout-error" role="alert">
+          <AlertCircle size={15} aria-hidden="true" />
+          <span>{generateViewsError}</span>
+        </div>
+      )}
+
+      {generateViewsNotice && (
+        <div className="inline-callout callout-success" role="status">
+          <Sparkles size={15} aria-hidden="true" />
+          <span>{generateViewsNotice}</span>
+        </div>
       )}
     </div>
   );

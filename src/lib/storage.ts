@@ -6,6 +6,7 @@ const OBJECTS_KEY = 'stl-workbench:objects:v1';
 const ORGANIC_PREFS_KEY = 'stl-workbench:organic:v1';
 const CAD_SESSION_KEY = 'stl-workbench:cad:v1';
 const API_KEYS_KEY = 'stl-workbench:api-keys:v1';
+const PRINT_CONFIG_KEY = 'stl-workbench:print-config:v1';
 
 export interface UserApiKeys {
   geminiApiKey: string;
@@ -140,7 +141,7 @@ export function loadViewerPrefs(): ViewerPrefs {
   const stored = readJson<Partial<ViewerPrefs>>(PREFS_KEY);
   if (!stored) return DEFAULT_VIEWER_PREFS;
   return {
-    mode: stored.mode === 'cad' ? 'cad' : 'organic',
+    mode: stored.mode === 'cad' || stored.mode === 'print' ? stored.mode : 'organic',
     bedPresetId: typeof stored.bedPresetId === 'string' ? stored.bedPresetId : DEFAULT_VIEWER_PREFS.bedPresetId,
     bedWidth:
       typeof stored.bedWidth === 'number' && stored.bedWidth >= 50
@@ -274,4 +275,12 @@ export function clearUserApiKeys(): void {
   } catch {
     // ignore
   }
+}
+
+export function loadStoredPrintConfig<T>(): Partial<T> | null {
+  return readJson<Partial<T>>(PRINT_CONFIG_KEY);
+}
+
+export function saveStoredPrintConfig<T>(config: T): void {
+  writeJson(PRINT_CONFIG_KEY, config);
 }

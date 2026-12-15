@@ -30,6 +30,12 @@ import {
   scaleGeometryProportionally,
   type TestPrimitiveKind,
 } from '../lib/meshUtils';
+import {
+  buildHeightBandPreviewGeometry,
+  buildOverhangHeatmapGeometry,
+} from '../lib/geometryAnalysis';
+import type { AmsSlotConfig, HeightColorBand } from '../lib/bambuLibrary';
+import type { ViewerVisualMode } from './PrintPrepPanel';
 
 const PRINT_BED_PRESETS: PrintBedPreset[] = [
   { id: 'bambu-256', label: '256 × 256 mm (Bambu X1/P1/A1)', widthMm: 256, depthMm: 256 },
@@ -141,6 +147,14 @@ export interface Viewer3DPanelProps {
   objects: PlateObject[];
   selectedObjectId: string | null;
   storageWarning?: boolean;
+  visualMode?: ViewerVisualMode;
+  overhangThresholdDeg?: number;
+  amsSlots?: AmsSlotConfig[];
+  objectSlotMap?: Record<string, number>;
+  heightBands?: HeightColorBand[];
+  syncedPrinterBed?: { widthMm: number; depthMm: number; label: string } | null;
+  onRegisterSnapshotGetter?: (getter: () => string | null) => void;
+  onQuickExport3mf?: (fileName: string) => void;
   onAddObject: (
     nextGeom: THREE.BufferGeometry,
     nextName?: string,
@@ -163,6 +177,14 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
   objects,
   selectedObjectId,
   storageWarning = false,
+  visualMode = 'standard',
+  overhangThresholdDeg = 30,
+  amsSlots = [],
+  objectSlotMap = {},
+  heightBands = [],
+  syncedPrinterBed = null,
+  onRegisterSnapshotGetter,
+  onQuickExport3mf,
   onAddObject,
   onUpdateSelectedGeometry,
   onSelectObject,
@@ -285,7 +307,11 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
     camera.position.set(190, -220, 165);
     cameraRef.current = camera;
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance',
+      preserveDrawingBuffer: true,
+    });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(width, height);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -293,6 +319,19 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
     rendererRef.current = renderer;
+
+    onRegisterSnapshotGetter?.(() => {
+      const r = rendererRef.current;
+      const s = sceneRef.current;
+      const c = cameraRef.current;
+      if (!r || !s || !c) return null;
+      try {
+        r.render(s, c);
+        return r.domElement.toDataURL('image/png');
+      } catch {
+        return null;
+      }
+    });
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
@@ -385,7 +424,9 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
     };
   }, []);
 
-  const exceedsBed = Boolean(bbox && (bbox.x > bedWidth || bbox.y > bedDepth));
+  const activeBedWidth = syncedPrinterBed ? syncedPrinterBed.widthMm : bedWidth;
+  const activeBedDepth = syncedPrinterBed ? syncedPrinterBed.depthMm : bedDepth;
+  const exceedsBed = Boolean(bbox && (bbox.x > activeBedWidth || bbox.y > activeBedDepth));
 
   // Update build plate grid when dimensions or overflow state change
   useEffect(() => {
@@ -396,10 +437,10 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
       scene.remove(plateGroupRef.current);
     }
 
-    const nextPlate = createBuildPlateGroup(bedWidth, bedDepth, exceedsBed);
+    const nextPlate = createBuildPlateGroup(activeBedWidth, activeBedDepth, exceedsBed);
     scene.add(nextPlate);
     plateGroupRef.current = nextPlate;
-  }, [bedWidth, bedDepth, exceedsBed]);
+  }, [activeBedWidth, activeBedDepth, exceedsBed]);
 
   // Sync all on-plate objects into Three.js scene & recalculate bounding box for selected object
   useEffect(() => {
@@ -408,6 +449,9 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
 
     for (const mesh of meshesRef.current.values()) {
       scene.remove(mesh);
+      if (mesh.userData.ownsClonedGeometry) {
+        mesh.geometry.dispose();
+      }
       (mesh.material as THREE.Material).dispose();
     }
     meshesRef.current.clear();
@@ -424,10 +468,45 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
 
     for (const obj of onPlateObjects) {
       const isSelected = obj.id === selectedObjectId;
+
+      let renderGeom: THREE.BufferGeometry = obj.geometry;
+      let ownsClonedGeometry = false;
+      let useVertexColors = false;
+      let baseColor = isSelected ? 0x38bdf8 : 0x64748b;
+
+      if (visualMode === 'overhang') {
+        renderGeom = buildOverhangHeatmapGeometry(obj.geometry, overhangThresholdDeg);
+        ownsClonedGeometry = true;
+        useVertexColors = true;
+        baseColor = 0xffffff;
+      } else if (visualMode === 'multicolor' && amsSlots.length > 0) {
+        const slotIdx = objectSlotMap[obj.id] ?? 1;
+        const slot = amsSlots.find((s) => s.slotIndex === slotIdx) ?? amsSlots[0];
+        const defaultHex = slot?.colorHex ?? '#38bdf8';
+
+        if (heightBands.length > 0) {
+          const coloredBands = heightBands.map((b) => {
+            const bandSlot = amsSlots.find((s) => s.slotIndex === b.slotIndex) ?? amsSlots[0];
+            return {
+              fromMm: b.fromMm,
+              toMm: b.toMm,
+              colorHex: bandSlot?.colorHex ?? defaultHex,
+            };
+          });
+          renderGeom = buildHeightBandPreviewGeometry(obj.geometry, defaultHex, coloredBands);
+          ownsClonedGeometry = true;
+          useVertexColors = true;
+          baseColor = 0xffffff;
+        } else {
+          baseColor = new THREE.Color(defaultHex).getHex();
+        }
+      }
+
       const material = new THREE.MeshStandardMaterial({
-        color: isSelected ? 0x38bdf8 : 0x64748b,
+        color: baseColor,
+        vertexColors: useVertexColors,
         roughness: isSelected ? 0.42 : 0.55,
-        metalness: 0.12,
+        metalness: 0.1,
         flatShading: false,
         side: THREE.DoubleSide,
         transparent: isSelected ? wireframe : false,
@@ -437,8 +516,9 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
         polygonOffsetUnits: 1,
       });
 
-      const mesh = new THREE.Mesh(obj.geometry, material);
+      const mesh = new THREE.Mesh(renderGeom, material);
       mesh.userData.objectId = obj.id;
+      mesh.userData.ownsClonedGeometry = ownsClonedGeometry;
       scene.add(mesh);
       meshesRef.current.set(obj.id, mesh);
     }
@@ -474,7 +554,7 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
     setTargetMmInput(String(Number(currentAxisVal.toFixed(2))));
 
     if (geometry.boundingBox) {
-      const fits = stats.x <= bedWidth && stats.y <= bedDepth;
+      const fits = stats.x <= activeBedWidth && stats.y <= activeBedDepth;
       const boxHelper = new THREE.Box3Helper(
         geometry.boundingBox.clone(),
         new THREE.Color(fits ? 0x38bdf8 : 0xf59e0b)
@@ -489,7 +569,7 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
       prevSelectedIdRef.current = selectedObjectId;
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [objects, selectedObjectId]);
+  }, [objects, selectedObjectId, visualMode, overhangThresholdDeg, amsSlots, objectSlotMap, heightBands, activeBedWidth, activeBedDepth]);
 
   // Toggle wireframe & bounding box visibility without resetting camera
   useEffect(() => {
@@ -564,15 +644,16 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
   const handleLocal3DFile = async (file: File) => {
     setLocalLoadError(null);
     const lower = file.name.toLowerCase();
-    let format: 'glb' | 'gltf' | 'stl' | 'obj' | 'ply' | null = null;
+    let format: 'glb' | 'gltf' | 'stl' | 'obj' | 'ply' | '3mf' | null = null;
     if (lower.endsWith('.stl')) format = 'stl';
+    else if (lower.endsWith('.3mf')) format = '3mf';
     else if (lower.endsWith('.glb')) format = 'glb';
     else if (lower.endsWith('.gltf')) format = 'gltf';
     else if (lower.endsWith('.obj')) format = 'obj';
     else if (lower.endsWith('.ply')) format = 'ply';
 
     if (!format) {
-      setLocalLoadError('Formato non supportato. Carica un file .stl, .glb, .gltf, .obj o .ply.');
+      setLocalLoadError('Formato non supportato. Carica un file .3mf, .stl, .glb, .gltf, .obj o .ply.');
       return;
     }
 
@@ -587,7 +668,7 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
       );
       onAddObject(
         loadedGeom,
-        file.name.replace(/\.(stl|glb|gltf|obj|ply)$/i, ''),
+        file.name.replace(/\.(3mf|stl|glb|gltf|obj|ply)$/i, ''),
         `File locale (${file.name})`,
         autoScaledFromNormalized
       );
@@ -619,45 +700,53 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
       {/* Top Viewport Header & Controls */}
       <div className="viewer-toolbar">
         <div className="viewer-toolbar-group">
-          <label htmlFor={bedSelectId} className="toolbar-label">
-            Piatto:
-          </label>
-          <select
-            id={bedSelectId}
-            className="toolbar-select"
-            value={bedPresetId}
-            onChange={(e) => handlePresetChange(e.target.value)}
-          >
-            {PRINT_BED_PRESETS.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.label}
-              </option>
-            ))}
-          </select>
+          {syncedPrinterBed ? (
+            <span className="hud-badge hud-badge-printer">
+              Piatto sincronizzato: {syncedPrinterBed.label} ({activeBedWidth} × {activeBedDepth} mm)
+            </span>
+          ) : (
+            <>
+              <label htmlFor={bedSelectId} className="toolbar-label">
+                Piatto:
+              </label>
+              <select
+                id={bedSelectId}
+                className="toolbar-select"
+                value={bedPresetId}
+                onChange={(e) => handlePresetChange(e.target.value)}
+              >
+                {PRINT_BED_PRESETS.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
 
-          {bedPresetId === 'custom' && (
-            <div className="custom-bed-inputs">
-              <input
-                type="number"
-                min={50}
-                max={1000}
-                value={bedWidth}
-                onChange={(e) => setBedWidth(Math.max(50, Number(e.target.value) || 220))}
-                aria-label="Larghezza piatto X in mm"
-                className="toolbar-num-input"
-              />
-              <span>×</span>
-              <input
-                type="number"
-                min={50}
-                max={1000}
-                value={bedDepth}
-                onChange={(e) => setBedDepth(Math.max(50, Number(e.target.value) || 220))}
-                aria-label="Profondità piatto Y in mm"
-                className="toolbar-num-input"
-              />
-              <span className="unit-tag">mm</span>
-            </div>
+              {bedPresetId === 'custom' && (
+                <div className="custom-bed-inputs">
+                  <input
+                    type="number"
+                    min={50}
+                    max={1000}
+                    value={bedWidth}
+                    onChange={(e) => setBedWidth(Math.max(50, Number(e.target.value) || 220))}
+                    aria-label="Larghezza piatto X in mm"
+                    className="toolbar-num-input"
+                  />
+                  <span>×</span>
+                  <input
+                    type="number"
+                    min={50}
+                    max={1000}
+                    value={bedDepth}
+                    onChange={(e) => setBedDepth(Math.max(50, Number(e.target.value) || 220))}
+                    aria-label="Profondità piatto Y in mm"
+                    className="toolbar-num-input"
+                  />
+                  <span className="unit-tag">mm</span>
+                </div>
+              )}
+            </>
           )}
         </div>
 
@@ -717,7 +806,7 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
           <input
             ref={fileInputRef}
             type="file"
-            accept=".stl,.glb,.gltf,.obj,.ply"
+            accept=".3mf,.stl,.glb,.gltf,.obj,.ply"
             className="visually-hidden"
             onChange={(e) => {
               const f = e.target.files?.[0];
@@ -731,7 +820,7 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
             onClick={() => fileInputRef.current?.click()}
           >
             <FolderOpen size={15} aria-hidden="true" />
-            <span>Apri .GLB / .STL</span>
+            <span>Apri .3MF / .STL</span>
           </button>
 
           <div className="primitive-quick-add">
@@ -784,9 +873,9 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
           {onPlateObjects.length === 0 && (
             <div className="canvas-empty-overlay">
               <Box size={36} strokeWidth={1.4} aria-hidden="true" />
-              <p className="empty-title">Nessun modello sul piatto ({bedWidth} × {bedDepth} mm)</p>
+              <p className="empty-title">Nessun modello sul piatto ({activeBedWidth} × {activeBedDepth} mm)</p>
               <p className="empty-sub">
-                Genera un modello dal pannello a sinistra, ripristina un oggetto dallo storico oppure trascina qui un file <code>.glb</code> o <code>.stl</code> locale.
+                Genera un modello dal pannello a sinistra, ripristina un oggetto dallo storico oppure trascina qui un file <code>.3mf</code>, <code>.glb</code> o <code>.stl</code> locale.
               </p>
             </div>
           )}
@@ -951,7 +1040,7 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
         <div className="status-banner status-warning" role="status">
           <AlertTriangle size={16} aria-hidden="true" />
           <span>
-            Attenzione: l'ingombro XY ({bbox.x} × {bbox.y} mm) supera il piatto configurato ({bedWidth} × {bedDepth} mm). Riscala il modello o seleziona un piatto più grande.
+            Attenzione: l'ingombro XY ({bbox.x} × {bbox.y} mm) supera il piatto configurato ({activeBedWidth} × {activeBedDepth} mm). Riscala il modello o seleziona un piatto più grande.
           </span>
         </div>
       )}
@@ -1055,10 +1144,10 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
           </div>
         </form>
 
-        {/* Binary STL Export */}
+        {/* Binary STL & Bambu .3MF Export */}
         <div className="export-card">
           <label htmlFor={exportNameId} className="prep-card-header">
-            Esportazione Slicer (.STL binario in mm)
+            Esportazione Slicer (.3MF Bambu / .STL)
           </label>
           <div className="export-controls-row">
             <input
@@ -1066,15 +1155,27 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
               type="text"
               value={exportName}
               onChange={(e) => setExportName(e.target.value)}
-              disabled={!geometry}
+              disabled={!geometry && onPlateObjects.length === 0}
               placeholder="nome_file"
               autoCorrect="off"
               autoCapitalize="none"
               spellCheck={false}
             />
+            {onQuickExport3mf && (
+              <button
+                type="button"
+                className="btn-primary btn-export-3mf-mini"
+                disabled={onPlateObjects.length === 0}
+                onClick={() => onQuickExport3mf(exportName || 'progetto_bambu')}
+                title="Esporta progetto .3MF completo di profilo Bambu Studio e colori AMS"
+              >
+                <Download size={15} aria-hidden="true" />
+                <span>.3MF</span>
+              </button>
+            )}
             <button
               type="button"
-              className="btn-primary btn-export-stl"
+              className="btn-secondary btn-export-stl-mini"
               disabled={!geometry}
               onClick={() => {
                 if (geometry) {
@@ -1082,8 +1183,8 @@ export const Viewer3DPanel: React.FC<Viewer3DPanelProps> = ({
                 }
               }}
             >
-              <Download size={16} aria-hidden="true" />
-              <span>Esporta .STL</span>
+              <Download size={15} aria-hidden="true" />
+              <span>.STL</span>
             </button>
           </div>
         </div>

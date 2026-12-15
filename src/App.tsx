@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type * as THREE from 'three';
 import {
   Box,
@@ -8,6 +8,7 @@ import {
   EyeOff,
   KeyRound,
   Layers,
+  Printer,
   Sparkles,
   AlertCircle,
   X,
@@ -17,9 +18,11 @@ import { fetchApiStatus } from './lib/apiClient';
 import {
   clearUserApiKeys,
   loadStoredObjects,
+  loadStoredPrintConfig,
   loadUserApiKeys,
   loadViewerPrefs,
   saveStoredObjects,
+  saveStoredPrintConfig,
   saveUserApiKeys,
   saveViewerPrefs,
   type UserApiKeys,
@@ -27,6 +30,51 @@ import {
 import { OrganicModePanel } from './components/OrganicModePanel';
 import { CadModePanel } from './components/CadModePanel';
 import { Viewer3DPanel } from './components/Viewer3DPanel';
+import {
+  PrintPrepPanel,
+  type PrintProjectState,
+  type ViewerVisualMode,
+} from './components/PrintPrepPanel';
+import { evaluateCompatibilityWarnings, getPrinterById } from './lib/bambuLibrary';
+import { analyzeGeometriesForPrinting } from './lib/geometryAnalysis';
+import { computeOptimizedPrintPlan } from './lib/printOptimizer';
+import { downloadBambu3mf } from './lib/bambu3mfExporter';
+import { parse3DBufferToGeometry, rotateGeometryEulerDeg } from './lib/meshUtils';
+
+const DEFAULT_PRINT_STATE: PrintProjectState = {
+  printerId: 'a1-mini',
+  nozzleMm: 0.4,
+  nozzleMaterial: 'stainless_steel',
+  buildPlate: 'Textured PEI Plate',
+  amsSystem: 'ams_lite',
+  slots: [
+    { slotIndex: 1, filamentId: 'bambu-pla-basic', colorHex: '#FFFFFF', colorName: 'Jade White' },
+    { slotIndex: 2, filamentId: 'bambu-pla-basic', colorHex: '#1E1E1E', colorName: 'Black' },
+    { slotIndex: 3, filamentId: 'bambu-pla-basic', colorHex: '#00AE42', colorName: 'Bambu Green' },
+    { slotIndex: 4, filamentId: 'bambu-pla-basic', colorHex: '#FF6A13', colorName: 'Orange' },
+  ],
+  objectSlotMap: {},
+  heightBands: [],
+  supportInterfaceSlot: 0,
+  priorities: { strength: 0.34, speed: 0.33, quality: 0.33 },
+  overrides: {},
+  useCaseText: '',
+};
+
+function dataUrlToUint8Array(dataUrl: string): Uint8Array | null {
+  try {
+    const base64 = dataUrl.split(',')[1];
+    if (!base64) return null;
+    const bin = window.atob(base64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return bytes;
+  } catch {
+    return null;
+  }
+}
 
 function createObjectId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -44,6 +92,26 @@ export const App: React.FC = () => {
   const [objects, setObjects] = useState<PlateObject[]>(initialStore.objects);
   const [selectedObjectId, setSelectedObjectId] = useState<string | null>(initialStore.selectedObjectId);
   const [storageWarning, setStorageWarning] = useState<boolean>(false);
+
+  const [printState, setPrintState] = useState<PrintProjectState>(() => {
+    const saved = loadStoredPrintConfig<PrintProjectState>();
+    if (!saved) return DEFAULT_PRINT_STATE;
+    return {
+      ...DEFAULT_PRINT_STATE,
+      ...saved,
+      slots: Array.isArray(saved.slots) && saved.slots.length > 0 ? saved.slots : DEFAULT_PRINT_STATE.slots,
+      priorities: saved.priorities ?? DEFAULT_PRINT_STATE.priorities,
+      overrides: saved.overrides ?? {},
+      objectSlotMap: saved.objectSlotMap ?? {},
+      heightBands: Array.isArray(saved.heightBands) ? saved.heightBands : [],
+    };
+  });
+  const [viewerVisualMode, setViewerVisualMode] = useState<ViewerVisualMode>('standard');
+  const snapshotGetterRef = useRef<(() => string | null) | null>(null);
+
+  useEffect(() => {
+    saveStoredPrintConfig(printState);
+  }, [printState]);
 
   const [userKeys, setUserKeys] = useState<UserApiKeys>(() => loadUserApiKeys());
   const [geminiDraft, setGeminiDraft] = useState<string>(userKeys.geminiApiKey);
@@ -228,6 +296,153 @@ export const App: React.FC = () => {
     setSelectedObjectId(null);
   };
 
+  // Print Preparation Derived Analysis, Plan & Guardrails
+  const onPlateObjects = useMemo(() => objects.filter((o) => o.onPlate), [objects]);
+  const selectedObject = useMemo(
+    () => objects.find((o) => o.id === selectedObjectId) ?? onPlateObjects[0] ?? null,
+    [objects, selectedObjectId, onPlateObjects]
+  );
+
+  const geometryAnalysis = useMemo(
+    () => analyzeGeometriesForPrinting(onPlateObjects.map((o) => o.geometry)),
+    [onPlateObjects]
+  );
+
+  const usedSlotIndices = useMemo(() => {
+    const used = new Set<number>();
+    for (const obj of onPlateObjects) {
+      used.add(printState.objectSlotMap[obj.id] ?? 1);
+    }
+    for (const band of printState.heightBands) {
+      used.add(band.slotIndex);
+    }
+    if (used.size === 0) used.add(1);
+    return Array.from(used);
+  }, [onPlateObjects, printState.objectSlotMap, printState.heightBands]);
+
+  const activePrinter = useMemo(() => getPrinterById(printState.printerId), [printState.printerId]);
+
+  const printPlan = useMemo(() => {
+    const primarySlot = printState.slots[0];
+    return computeOptimizedPrintPlan({
+      printerId: printState.printerId,
+      nozzleMm: printState.nozzleMm,
+      primaryFilamentId: primarySlot?.filamentId ?? 'bambu-pla-basic',
+      slots: printState.slots,
+      activeColorCount: usedSlotIndices.length,
+      heightBandCount: printState.heightBands.length > 0 ? printState.heightBands.length + 1 : 0,
+      supportInterfaceSlot: printState.supportInterfaceSlot,
+      priorities: printState.priorities,
+      analysis: geometryAnalysis,
+      overrides: printState.overrides,
+    });
+  }, [printState, usedSlotIndices.length, geometryAnalysis]);
+
+  const compatibilityWarnings = useMemo(
+    () =>
+      evaluateCompatibilityWarnings({
+        printer: activePrinter,
+        nozzleMm: printState.nozzleMm,
+        nozzleMaterial: printState.nozzleMaterial,
+        buildPlate: printState.buildPlate,
+        amsSystem: printState.amsSystem,
+        activeSlots: printState.slots,
+        usedSlotIndices,
+        supportInterfaceSlot: printState.supportInterfaceSlot,
+        plateBoundsMm: geometryAnalysis
+          ? {
+              x: geometryAnalysis.widthMm,
+              y: geometryAnalysis.depthMm,
+              z: geometryAnalysis.heightMm,
+            }
+          : null,
+      }),
+    [activePrinter, printState, usedSlotIndices, geometryAnalysis]
+  );
+
+  const handleRegisterSnapshotGetter = useCallback((getter: () => string | null) => {
+    snapshotGetterRef.current = getter;
+  }, []);
+
+  const handleCaptureSnapshot = useCallback((): string | null => {
+    return snapshotGetterRef.current ? snapshotGetterRef.current() : null;
+  }, []);
+
+  const handleApplyOptimalOrientation = (rotXDeg: number, rotYDeg: number) => {
+    const target = selectedObject;
+    if (!target) return;
+    const cloned = target.geometry.clone();
+    rotateGeometryEulerDeg(cloned, rotXDeg, rotYDeg, 0);
+    setObjects((prev) =>
+      prev.map((obj) => {
+        if (obj.id !== target.id) return obj;
+        obj.geometry.dispose();
+        return { ...obj, geometry: cloned };
+      })
+    );
+  };
+
+  const handleImport3DFiles = async (files: File[]) => {
+    const errors: string[] = [];
+    for (const file of files) {
+      const lower = file.name.toLowerCase();
+      let format: 'glb' | 'gltf' | 'stl' | 'obj' | 'ply' | '3mf' | null = null;
+      if (lower.endsWith('.stl')) format = 'stl';
+      else if (lower.endsWith('.3mf')) format = '3mf';
+      else if (lower.endsWith('.glb')) format = 'glb';
+      else if (lower.endsWith('.gltf')) format = 'gltf';
+      else if (lower.endsWith('.obj')) format = 'obj';
+      else if (lower.endsWith('.ply')) format = 'ply';
+
+      if (!format) {
+        errors.push(`"${file.name}": formato non supportato (usa .stl, .3mf, .glb, .obj o .ply).`);
+        continue;
+      }
+
+      const arrayBuf = await file.arrayBuffer();
+      const { geometry: loadedGeom, autoScaledFromNormalized } = await parse3DBufferToGeometry(
+        arrayBuf,
+        format,
+        format === 'glb' || format === 'gltf' || format === 'obj'
+          ? { autoScaleTinyModelsToMm: 80 }
+          : undefined
+      );
+      addPlateObject(
+        loadedGeom,
+        file.name.replace(/\.(3mf|stl|glb|gltf|obj|ply)$/i, ''),
+        `File locale (${file.name})`,
+        autoScaledFromNormalized
+      );
+    }
+
+    if (errors.length > 0) {
+      throw new Error(errors.join(' '));
+    }
+  };
+
+  const handleExport3mf = (fileName: string): { byteLength: number; fileName: string } | null => {
+    if (onPlateObjects.length === 0) return null;
+    const snapUrl = handleCaptureSnapshot();
+    const thumbnailPngBytes = snapUrl ? dataUrlToUint8Array(snapUrl) : null;
+
+    return downloadBambu3mf({
+      fileName: fileName || selectedObject?.name || 'progetto_bambu',
+      printerId: printState.printerId,
+      nozzleMm: printState.nozzleMm,
+      buildPlate: printState.buildPlate,
+      slots: printState.slots,
+      settings: printPlan.effectiveSettings,
+      objects: onPlateObjects.map((obj) => ({
+        id: obj.id,
+        name: obj.name,
+        geometry: obj.geometry,
+        extruderSlot: Math.min(printState.slots.length, Math.max(1, printState.objectSlotMap[obj.id] ?? 1)),
+      })),
+      heightBands: printState.heightBands,
+      thumbnailPngBytes,
+    });
+  };
+
   return (
     <div className="app-shell">
       <header className="app-header">
@@ -258,6 +473,15 @@ export const App: React.FC = () => {
           >
             <Compass size={15} aria-hidden="true" />
             <span>2. Pezzo Tecnico / CAD</span>
+          </button>
+          <button
+            type="button"
+            className={`mode-tab ${mode === 'print' ? 'active' : ''}`}
+            aria-pressed={mode === 'print'}
+            onClick={() => setMode('print')}
+          >
+            <Printer size={15} aria-hidden="true" />
+            <span>3. Prepara Stampa (.3MF)</span>
           </button>
         </nav>
 
@@ -315,11 +539,18 @@ export const App: React.FC = () => {
                   Ideale per miniature, statue, oggetti artistici e forme libere tramite Hugging Face Spaces gratuiti.
                 </p>
               </>
-            ) : (
+            ) : mode === 'cad' ? (
               <>
                 <h2>Pezzo Tecnico / CAD (Foto + Misure)</h2>
                 <p>
                   Ideale per staffe, supporti, boccole, ganci e ricambi funzionali in scala millimetrica esatta.
+                </p>
+              </>
+            ) : (
+              <>
+                <h2>Prepara Stampa .3MF (Bambu Studio)</h2>
+                <p>
+                  Ottimizza stampante, filamenti Bambu Lab, colori AMS, supporti e parametri con export .3MF pronto da aprire in Bambu Studio.
                 </p>
               </>
             )}
@@ -338,13 +569,48 @@ export const App: React.FC = () => {
               onModelGenerated={handleModelGenerated}
             />
           </div>
+
+          <div hidden={mode !== 'print'}>
+            <PrintPrepPanel
+              state={printState}
+              onChangeState={setPrintState}
+              plan={printPlan}
+              warnings={compatibilityWarnings}
+              analysis={geometryAnalysis}
+              onPlateObjects={onPlateObjects}
+              viewerVisualMode={viewerVisualMode}
+              onChangeViewerVisualMode={setViewerVisualMode}
+              onApplyOptimalOrientation={handleApplyOptimalOrientation}
+              onImport3DFiles={handleImport3DFiles}
+              onExport3mf={handleExport3mf}
+              onCaptureSnapshot={handleCaptureSnapshot}
+              apiStatus={effectiveApiStatus}
+              defaultExportName={selectedObject?.name ?? 'progetto_bambu'}
+            />
+          </div>
         </aside>
 
-        {/* Right 3D Print Plate & STL Export Area */}
+        {/* Right 3D Print Plate & STL/3MF Export Area */}
         <Viewer3DPanel
           objects={objects}
           selectedObjectId={selectedObjectId}
           storageWarning={storageWarning}
+          visualMode={mode === 'print' ? viewerVisualMode : 'standard'}
+          overhangThresholdDeg={printPlan.effectiveSettings.support_threshold_angle}
+          amsSlots={printState.slots}
+          objectSlotMap={printState.objectSlotMap}
+          heightBands={printState.heightBands}
+          syncedPrinterBed={
+            mode === 'print'
+              ? {
+                  widthMm: activePrinter.buildVolume.x,
+                  depthMm: activePrinter.buildVolume.y,
+                  label: activePrinter.shortName,
+                }
+              : null
+          }
+          onRegisterSnapshotGetter={handleRegisterSnapshotGetter}
+          onQuickExport3mf={(name) => handleExport3mf(name)}
           onAddObject={addPlateObject}
           onUpdateSelectedGeometry={handleUpdateSelectedGeometry}
           onSelectObject={handleSelectObject}

@@ -18,7 +18,11 @@ import type {
   UploadedPhoto,
 } from '../types';
 import { PhotoDropzone } from './PhotoDropzone';
-import { generateOrRefineCadApi } from '../lib/apiClient';
+import {
+  generateMissingViewsApi,
+  generateOrRefineCadApi,
+  type MissingViewAngle,
+} from '../lib/apiClient';
 import { executeJscadToGeometry } from '../lib/jscadRunner';
 import { loadCadSession, saveCadSession } from '../lib/storage';
 
@@ -58,6 +62,9 @@ export const CadModePanel: React.FC<CadModePanelProps> = ({
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [generatingViews, setGeneratingViews] = useState(false);
+  const [generateViewsError, setGenerateViewsError] = useState<string | null>(null);
+  const [generateViewsNotice, setGenerateViewsNotice] = useState<string | null>(null);
 
   const [currentCode, setCurrentCode] = useState<string>(initialCadSession?.currentCode ?? '');
   const [editableCode, setEditableCode] = useState<string>(initialCadSession?.currentCode ?? '');
@@ -95,6 +102,47 @@ export const CadModePanel: React.FC<CadModePanelProps> = ({
       return [...prev, ...added];
     });
     setError(null);
+    setGenerateViewsError(null);
+    setGenerateViewsNotice(null);
+  };
+
+  const handleGenerateMissingViews = async () => {
+    if (photos.length === 0 || photos.length >= 3 || generatingViews || loading) return;
+    const allAdditionalAngles: MissingViewAngle[] = ['back', 'left'];
+    const targetAngles = allAdditionalAngles.slice(Math.max(0, photos.length - 1));
+    if (targetAngles.length === 0) return;
+
+    setGeneratingViews(true);
+    setGenerateViewsError(null);
+    setGenerateViewsNotice(null);
+    try {
+      const { views, modelUsed } = await generateMissingViewsApi(
+        photos.map((p) => p.file),
+        targetAngles
+      );
+      if (views.length > 0) {
+        setPhotos((prev) => {
+          const remaining = Math.max(0, 3 - prev.length);
+          const added = views.slice(0, remaining).map((v) => ({
+            id: `${Date.now()}-${v.role}-${Math.random().toString(36).slice(2, 6)}`,
+            file: v.file,
+            previewUrl: URL.createObjectURL(v.file),
+            name: v.file.name,
+            viewRole: v.role,
+          }));
+          return [...prev, ...added];
+        });
+        setGenerateViewsNotice(
+          `Generate ${views.length} viste aggiuntive (${views.map((v) => v.label).join(', ')}) con ${modelUsed}!`
+        );
+      }
+    } catch (err) {
+      setGenerateViewsError(
+        err instanceof Error ? err.message : 'Impossibile generare le altre angolazioni con Gemini.'
+      );
+    } finally {
+      setGeneratingViews(false);
+    }
   };
 
   const handleRemovePhoto = (id: string) => {
@@ -275,8 +323,19 @@ export const CadModePanel: React.FC<CadModePanelProps> = ({
           maxPhotos={3}
           label="1. Foto del pezzo tecnico (1–3 viste)"
           hint="Carica da 1 a 3 foto di una staffa, supporto, boccola, adattatore o gancio da ricostruire."
+          showViewRoles={photos.length > 1}
           onAddFiles={handleAddFiles}
           onRemovePhoto={handleRemovePhoto}
+          onGenerateMissingViews={handleGenerateMissingViews}
+          generatingViews={generatingViews}
+          generateViewsDisabled={!apiStatus?.hasGeminiKey || loading}
+          generateViewsLabel={
+            photos.length === 1
+              ? 'Genera Retro e Profilo Laterale con Gemini'
+              : 'Genera l’ultima angolazione mancante con Gemini'
+          }
+          generateViewsError={generateViewsError}
+          generateViewsNotice={generateViewsNotice}
         />
 
         <div className="panel-block">

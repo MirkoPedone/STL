@@ -5,7 +5,16 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
 import multer from 'multer';
-import { analyzePhotosFor3D, generateOrRefineCad, GEMINI_MODEL, type UploadedImageBuffer } from './geminiService.ts';
+import {
+  analyzePhotosFor3D,
+  compileJscadToBinaryStlServerSide,
+  generateMissingViewsWithGemini,
+  generateOrRefineCad,
+  optimizePrintSettingsWithGemini,
+  GEMINI_MODEL,
+  type UploadedImageBuffer,
+  type ViewAngleRole,
+} from './geminiService.ts';
 import { generateOrganic3D, inspectHfSpace } from './hfService.ts';
 
 interface CachedMeshFile {
@@ -16,6 +25,32 @@ interface CachedMeshFile {
 }
 
 const generatedMeshCache = new Map<string, CachedMeshFile>();
+
+interface AsyncOrganicJob {
+  id: string;
+  status: 'queued' | 'running' | 'completed' | 'error';
+  stage: string;
+  message: string;
+  progressPercent: number | null;
+  downloadUrl?: string;
+  fileName?: string;
+  format?: string;
+  fileSizeBytes?: number;
+  spaceUsed?: string;
+  error?: string;
+  createdAt: number;
+}
+
+const organicJobs = new Map<string, AsyncOrganicJob>();
+
+function cleanupOldJobs() {
+  const now = Date.now();
+  for (const [id, job] of organicJobs.entries()) {
+    if (now - job.createdAt > 30 * 60 * 1000) {
+      organicJobs.delete(id);
+    }
+  }
+}
 
 function storeGeneratedMesh(buffer: Buffer, fileName: string, format: string): string {
   const now = Date.now();
@@ -88,6 +123,45 @@ app.post('/api/gemini/precheck', upload.array('photos', 8), async (req, res) => 
     res.json(analysis);
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Errore sconosciuto durante il pre-check Gemini.';
+    res.status(500).json({ error: msg });
+  }
+});
+
+// 2b. Gemini Multi-View Angle Generation from 1+ reference photo(s)
+app.post('/api/gemini/generate-views', upload.array('photos', 4), async (req, res) => {
+  try {
+    const files = filesToUploadedBuffers(req.files as Express.Multer.File[]);
+    if (files.length === 0) {
+      res.status(400).json({ error: 'Carica almeno 1 foto di riferimento per generare le altre angolazioni.' });
+      return;
+    }
+
+    let targetAngles: ViewAngleRole[] = ['back', 'left', 'right'];
+    if (req.body?.targetAngles) {
+      try {
+        const parsed = JSON.parse(String(req.body.targetAngles));
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          targetAngles = parsed.filter(
+            (a): a is ViewAngleRole => a === 'back' || a === 'left' || a === 'right'
+          );
+        }
+      } catch {
+        // fallback to default
+      }
+    }
+
+    const geminiKeyOverride = req.header('x-gemini-api-key') || undefined;
+    const result = await generateMissingViewsWithGemini({
+      images: files,
+      targetAngles,
+      apiKeyOverride: geminiKeyOverride,
+    });
+    res.json(result);
+  } catch (err) {
+    const msg =
+      err instanceof Error
+        ? err.message
+        : 'Errore sconosciuto durante la generazione delle angolazioni con Gemini.';
     res.status(500).json({ error: msg });
   }
 });
@@ -186,6 +260,75 @@ app.get('/api/hf/file/:id', (req, res) => {
   res.send(entry.buffer);
 });
 
+// 4c. Mobile-resilient Async Organic 3D Job API (survives screen lock / app switch!)
+app.post('/api/mobile/jobs/organic', upload.array('photos', 8), (req, res) => {
+  cleanupOldJobs();
+  const files = filesToUploadedBuffers(req.files as Express.Multer.File[]);
+  const spaceId = String(req.body?.spaceId || 'tencent/Hunyuan3D-2').trim();
+  const removeBackground = req.body?.removeBackground !== 'false';
+  const steps = req.body?.steps ? Number(req.body.steps) : undefined;
+  const hfTokenOverride = req.header('x-hf-token') || undefined;
+
+  if (files.length === 0) {
+    res.status(400).json({ error: 'Carica almeno una foto per avviare la ricostruzione 3D.' });
+    return;
+  }
+
+  const jobId = crypto.randomUUID();
+  const job: AsyncOrganicJob = {
+    id: jobId,
+    status: 'queued',
+    stage: 'queued',
+    message: `Avvio generazione su ${spaceId}...`,
+    progressPercent: 5,
+    createdAt: Date.now(),
+  };
+  organicJobs.set(jobId, job);
+
+  // Fire-and-forget background task so mobile clients can poll cleanly
+  void (async () => {
+    job.status = 'running';
+    try {
+      const generated = await generateOrganic3D(
+        { spaceId, images: files, removeBackground, steps, hfTokenOverride },
+        (progress) => {
+          job.stage = progress.stage || 'running';
+          if (progress.message) job.message = progress.message;
+          if (typeof progress.progressPercent === 'number') {
+            job.progressPercent = progress.progressPercent;
+          }
+        }
+      );
+      const meshId = storeGeneratedMesh(generated.buffer, generated.fileName, generated.format);
+      job.status = 'completed';
+      job.stage = 'done';
+      job.message = 'Modello 3D pronto!';
+      job.progressPercent = 100;
+      job.downloadUrl = `/api/hf/file/${meshId}`;
+      job.fileName = generated.fileName;
+      job.format = generated.format;
+      job.fileSizeBytes = generated.buffer.byteLength;
+      job.spaceUsed = generated.spaceUsed;
+    } catch (err) {
+      job.status = 'error';
+      job.stage = 'error';
+      job.error = err instanceof Error ? err.message : 'Errore durante la generazione 3D.';
+      job.message = job.error;
+    }
+  })();
+
+  res.status(202).json({ jobId, status: job.status });
+});
+
+app.get('/api/mobile/jobs/:id', (req, res) => {
+  const job = organicJobs.get(req.params.id);
+  if (!job) {
+    res.status(404).json({ error: 'Job non trovato o scaduto.' });
+    return;
+  }
+  res.json(job);
+});
+
 // 5. Technical / Parametric CAD generation & iterative refinement with Gemini
 app.post('/api/gemini/cad', upload.array('photos', 4), async (req, res) => {
   try {
@@ -231,9 +374,71 @@ app.post('/api/gemini/cad', upload.array('photos', 4), async (req, res) => {
       apiKeyOverride: geminiKeyOverride,
     });
 
-    res.json(cadResult);
+    // Also compile binary STL server-side for mobile clients (zero eval/new Function needed on iOS/Android)
+    let stlDownloadUrl: string | undefined;
+    let stlFileName: string | undefined;
+    let stlStats: {
+      triangles: number;
+      widthMm: number;
+      depthMm: number;
+      heightMm: number;
+      volumeCm3: number;
+    } | undefined;
+
+    try {
+      const compiled = compileJscadToBinaryStlServerSide(cadResult.code);
+      const baseSlug = (files[0]?.originalName || 'pezzo_cad')
+        .replace(/\.[^.]+$/, '')
+        .replace(/[^a-zA-Z0-9_-]+/g, '_') || 'pezzo_cad';
+      stlFileName = `${baseSlug}_cad.stl`;
+      const meshId = storeGeneratedMesh(compiled.buffer, stlFileName, 'stl');
+      stlDownloadUrl = `/api/hf/file/${meshId}`;
+      stlStats = {
+        triangles: compiled.triangles,
+        widthMm: compiled.widthMm,
+        depthMm: compiled.depthMm,
+        heightMm: compiled.heightMm,
+        volumeCm3: compiled.volumeCm3,
+      };
+    } catch {
+      // Keep web client compatibility even if binary STL helper fails
+    }
+
+    res.json({
+      ...cadResult,
+      stlDownloadUrl,
+      stlFileName,
+      stlStats,
+    });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Errore durante la generazione CAD con Gemini.';
+    res.status(500).json({ error: msg });
+  }
+});
+
+// 6. Gemini 3D Print Settings Optimizer for Bambu Studio .3MF
+app.post('/api/gemini/optimize-print', async (req, res) => {
+  try {
+    const body = req.body ?? {};
+    const geminiKeyOverride = req.header('x-gemini-api-key') || undefined;
+    const result = await optimizePrintSettingsWithGemini({
+      useCase: String(body.useCase || ''),
+      printerName: String(body.printerName || 'Bambu Lab A1 mini'),
+      printerEnclosed: Boolean(body.printerEnclosed),
+      maxBedTempC: Number(body.maxBedTempC) || 80,
+      nozzleMm: Number(body.nozzleMm) || 0.4,
+      nozzleMaterial: String(body.nozzleMaterial || 'stainless_steel'),
+      buildPlate: String(body.buildPlate || 'Textured PEI Plate'),
+      amsSystem: String(body.amsSystem || 'ams_lite'),
+      availableFilaments: Array.isArray(body.availableFilaments) ? body.availableFilaments : [],
+      currentSlotFilaments: Array.isArray(body.currentSlotFilaments) ? body.currentSlotFilaments : [],
+      geometryStats: body.geometryStats ?? null,
+      snapshotBase64: typeof body.snapshotBase64 === 'string' ? body.snapshotBase64 : undefined,
+      apiKeyOverride: geminiKeyOverride,
+    });
+    res.json(result);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Errore durante l’ottimizzazione stampa con Gemini.';
     res.status(500).json({ error: msg });
   }
 });

@@ -20,9 +20,11 @@ import type {
 import { loadOrganicPrefs, saveOrganicPrefs } from '../lib/storage';
 import { PhotoDropzone } from './PhotoDropzone';
 import {
+  generateMissingViewsApi,
   inspectSpaceApi,
   runPhotoPrecheckApi,
   streamOrganic3DGeneration,
+  type MissingViewAngle,
 } from '../lib/apiClient';
 import { base64ToArrayBuffer, parse3DBufferToGeometry } from '../lib/meshUtils';
 
@@ -111,6 +113,10 @@ export const OrganicModePanel: React.FC<OrganicModePanelProps> = ({
   const [progressPercent, setProgressPercent] = useState<number | null>(null);
   const [generationError, setGenerationError] = useState<string | null>(null);
 
+  const [generatingViews, setGeneratingViews] = useState(false);
+  const [generateViewsError, setGenerateViewsError] = useState<string | null>(null);
+  const [generateViewsNotice, setGenerateViewsNotice] = useState<string | null>(null);
+
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -155,6 +161,48 @@ export const OrganicModePanel: React.FC<OrganicModePanelProps> = ({
     setPrecheckResult(null);
     setPrecheckError(null);
     setGenerationError(null);
+    setGenerateViewsError(null);
+    setGenerateViewsNotice(null);
+  };
+
+  const handleGenerateMissingViews = async () => {
+    if (photos.length === 0 || photos.length >= 4 || generatingViews || generating) return;
+    const allAdditionalAngles: MissingViewAngle[] = ['back', 'left', 'right'];
+    // Existing photos occupy slots [0 .. photos.length-1], where slot 0 = Fronte, 1 = Retro, 2 = Sinistra, 3 = Destra
+    const targetAngles = allAdditionalAngles.slice(Math.max(0, photos.length - 1));
+    if (targetAngles.length === 0) return;
+
+    setGeneratingViews(true);
+    setGenerateViewsError(null);
+    setGenerateViewsNotice(null);
+    try {
+      const { views, modelUsed } = await generateMissingViewsApi(
+        photos.map((p) => p.file),
+        targetAngles
+      );
+      if (views.length > 0) {
+        setPhotos((prev) => {
+          const remaining = Math.max(0, 4 - prev.length);
+          const added = views.slice(0, remaining).map((v) => ({
+            id: `${Date.now()}-${v.role}-${Math.random().toString(36).slice(2, 6)}`,
+            file: v.file,
+            previewUrl: URL.createObjectURL(v.file),
+            name: v.file.name,
+            viewRole: v.role,
+          }));
+          return [...prev, ...added];
+        });
+        setGenerateViewsNotice(
+          `Generate ${views.length} nuove viste (${views.map((v) => v.label).join(', ')}) con ${modelUsed}!`
+        );
+      }
+    } catch (err) {
+      setGenerateViewsError(
+        err instanceof Error ? err.message : 'Impossibile generare le altre angolazioni con Gemini.'
+      );
+    } finally {
+      setGeneratingViews(false);
+    }
   };
 
   const handleRemovePhoto = (id: string) => {
@@ -292,19 +340,41 @@ export const OrganicModePanel: React.FC<OrganicModePanelProps> = ({
         hint={
           supportsMultiView
             ? 'Carica da 1 a 4 angolazioni (Fronte, Retro, Sinistra, Destra) su sfondo uniforme e ben illuminato.'
-            : 'Carica 1 foto nitida dell\'oggetto intero (oppure seleziona uno Space Multi-Vista per usare fino a 4 foto).'
+            : 'Carica 1 foto nitida dell\'oggetto intero (oppure genera le altre angolazioni con Gemini per i motori Multi-Vista).'
         }
-        showViewRoles={supportsMultiView && photos.length > 1}
+        showViewRoles={photos.length > 1}
         onAddFiles={handleAddFiles}
         onRemovePhoto={handleRemovePhoto}
+        onGenerateMissingViews={handleGenerateMissingViews}
+        generatingViews={generatingViews}
+        generateViewsDisabled={!apiStatus?.hasGeminiKey || generating}
+        generateViewsLabel={
+          photos.length === 1
+            ? 'Genera Retro, Sinistra e Destra con Gemini'
+            : `Genera le ${4 - photos.length} angolazioni mancanti con Gemini`
+        }
+        generateViewsError={generateViewsError}
+        generateViewsNotice={generateViewsNotice}
       />
 
       {photos.length > 1 && !supportsMultiView && (
         <div className="inline-callout callout-warning" role="status">
           <AlertTriangle size={15} aria-hidden="true" />
-          <span>
-            Hai caricato {photos.length} foto, ma <strong>{effectiveSpaceId}</strong> accetta una singola vista (verrà usata la prima foto). Passa a <code>tencent/Hunyuan3D-2mv</code> o <code>trellis-community/TRELLIS</code> per sfruttare tutte le viste.
-          </span>
+          <div className="multiview-switch-callout">
+            <span>
+              Hai {photos.length} foto, ma <strong>{effectiveSpaceId}</strong> usa una sola vista. Passa a un motore Multi-Vista per sfruttarle tutte:
+            </span>
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              onClick={() => {
+                setSelectedPreset('tencent/Hunyuan3D-2mv');
+                setSpaceInspection(null);
+              }}
+            >
+              Usa Hunyuan3D-2mv (1–4 Foto)
+            </button>
+          </div>
         </div>
       )}
 

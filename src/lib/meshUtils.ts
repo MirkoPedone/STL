@@ -6,6 +6,7 @@ import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { PLYLoader } from 'three/examples/jsm/loaders/PLYLoader.js';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { BoundingBoxMm } from '../types';
+import { parse3mfArrayBufferToGeometry } from './bambu3mfExporter';
 
 /**
  * Strips extra attributes (uv, color, tangent, skinIndex...) so multiple meshes
@@ -65,12 +66,16 @@ export interface LoadedMeshResult {
 
 export async function parse3DBufferToGeometry(
   buffer: ArrayBuffer,
-  formatHint: 'glb' | 'gltf' | 'stl' | 'obj' | 'ply',
+  formatHint: 'glb' | 'gltf' | 'stl' | 'obj' | 'ply' | '3mf',
   options?: { autoScaleTinyModelsToMm?: number }
 ): Promise<LoadedMeshResult> {
   let geometry: THREE.BufferGeometry;
 
-  if (formatHint === 'stl') {
+  if (formatHint === '3mf') {
+    const raw = parse3mfArrayBufferToGeometry(buffer);
+    geometry = normalizeGeometryForMerge(raw);
+    raw.dispose();
+  } else if (formatHint === 'stl') {
     const loader = new STLLoader();
     const raw = loader.parse(buffer);
     geometry = normalizeGeometryForMerge(raw);
@@ -169,6 +174,20 @@ export function rotateGeometry90Deg(geometry: THREE.BufferGeometry, axis: 'x' | 
   if (axis === 'x') geometry.rotateX(rad);
   else if (axis === 'y') geometry.rotateY(rad);
   else geometry.rotateZ(rad);
+
+  geometry.computeVertexNormals();
+  placeGeometryOnBedAndCenter(geometry);
+}
+
+export function rotateGeometryEulerDeg(
+  geometry: THREE.BufferGeometry,
+  rotXDeg: number,
+  rotYDeg: number,
+  rotZDeg = 0
+): void {
+  if (rotXDeg) geometry.rotateX(THREE.MathUtils.degToRad(rotXDeg));
+  if (rotYDeg) geometry.rotateY(THREE.MathUtils.degToRad(rotYDeg));
+  if (rotZDeg) geometry.rotateZ(THREE.MathUtils.degToRad(rotZDeg));
 
   geometry.computeVertexNormals();
   placeGeometryOnBedAndCenter(geometry);

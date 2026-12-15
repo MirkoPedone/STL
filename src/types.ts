@@ -1,6 +1,6 @@
 import type * as THREE from 'three';
 
-export type AppMode = 'organic' | 'cad';
+export type AppMode = 'organic' | 'cad' | 'print';
 
 export interface UploadedPhoto {
   id: string;

@@ -175,6 +175,136 @@ function validateJscadServerSide(code: string): { ok: boolean; polygonCount?: nu
   }
 }
 
+export interface CompiledStlResult {
+  buffer: Buffer;
+  triangles: number;
+  widthMm: number;
+  depthMm: number;
+  heightMm: number;
+  volumeCm3: number;
+}
+
+/**
+ * Compiles @jscad/modeling v2 code server-side directly into a binary STL Buffer
+ * centered in X/Y and placed flush on Z=0 (ideal for mobile clients & App Store safety).
+ */
+export function compileJscadToBinaryStlServerSide(code: string): CompiledStlResult {
+  const cleanCode = code
+    .replace(/^```(?:javascript|js|ts)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  const factory = new Function(
+    'jscad',
+    `"use strict";\n${cleanCode}\n; if (typeof buildModel !== "function") { throw new Error("La funzione buildModel(jscad) non è definita."); } return buildModel(jscad);`
+  );
+  const rawResult = factory(jscad);
+  const solid = Array.isArray(rawResult) ? jscad.booleans.union(...rawResult) : rawResult;
+  const polygons = jscad.geometries.geom3.toPolygons(solid) as Array<{
+    vertices: Array<[number, number, number]>;
+  }>;
+
+  const tris: Array<[[number, number, number], [number, number, number], [number, number, number]]> = [];
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+
+  for (const poly of polygons) {
+    const verts = poly.vertices;
+    if (!verts || verts.length < 3) continue;
+    for (let i = 1; i < verts.length - 1; i++) {
+      const p0 = verts[0];
+      const p1 = verts[i];
+      const p2 = verts[i + 1];
+      tris.push([p0, p1, p2]);
+      for (const p of [p0, p1, p2]) {
+        if (p[0] < minX) minX = p[0];
+        if (p[0] > maxX) maxX = p[0];
+        if (p[1] < minY) minY = p[1];
+        if (p[1] > maxY) maxY = p[1];
+        if (p[2] < minZ) minZ = p[2];
+        if (p[2] > maxZ) maxZ = p[2];
+      }
+    }
+  }
+
+  if (tris.length === 0) {
+    throw new Error('Impossibile compilare lo STL: nessun triangolo generato.');
+  }
+
+  const cx = (minX + maxX) / 2;
+  const cy = (minY + maxY) / 2;
+  const zShift = minZ;
+
+  const out = Buffer.alloc(84 + tris.length * 50);
+  out.write('STL Workbench Mobile Binary STL', 0, 'ascii');
+  out.writeUInt32LE(tris.length, 80);
+
+  let offset = 84;
+  let signedVolMm3 = 0;
+
+  for (const [rawA, rawB, rawC] of tris) {
+    const ax = rawA[0] - cx;
+    const ay = rawA[1] - cy;
+    const az = rawA[2] - zShift;
+    const bx = rawB[0] - cx;
+    const by = rawB[1] - cy;
+    const bz = rawB[2] - zShift;
+    const cxp = rawC[0] - cx;
+    const cyp = rawC[1] - cy;
+    const czp = rawC[2] - zShift;
+
+    const ux = bx - ax;
+    const uy = by - ay;
+    const uz = bz - az;
+    const vx = cxp - ax;
+    const vy = cyp - ay;
+    const vz = czp - az;
+
+    let nx = uy * vz - uz * vy;
+    let ny = uz * vx - ux * vz;
+    let nz = ux * vy - uy * vx;
+    const nLen = Math.hypot(nx, ny, nz);
+    if (nLen > 1e-9) {
+      nx /= nLen;
+      ny /= nLen;
+      nz /= nLen;
+    }
+
+    const bcx = by * czp - bz * cyp;
+    const bcy = bz * cxp - bx * czp;
+    const bcz = bx * cyp - by * cxp;
+    signedVolMm3 += (ax * bcx + ay * bcy + az * bcz) / 6;
+
+    out.writeFloatLE(nx, offset);
+    out.writeFloatLE(ny, offset + 4);
+    out.writeFloatLE(nz, offset + 8);
+    out.writeFloatLE(ax, offset + 12);
+    out.writeFloatLE(ay, offset + 16);
+    out.writeFloatLE(az, offset + 20);
+    out.writeFloatLE(bx, offset + 24);
+    out.writeFloatLE(by, offset + 28);
+    out.writeFloatLE(bz, offset + 32);
+    out.writeFloatLE(cxp, offset + 36);
+    out.writeFloatLE(cyp, offset + 40);
+    out.writeFloatLE(czp, offset + 44);
+    out.writeUInt16LE(0, offset + 48);
+    offset += 50;
+  }
+
+  return {
+    buffer: out,
+    triangles: tris.length,
+    widthMm: Number((maxX - minX).toFixed(2)),
+    depthMm: Number((maxY - minY).toFixed(2)),
+    heightMm: Number((maxZ - minZ).toFixed(2)),
+    volumeCm3: Number((Math.abs(signedVolMm3) / 1000).toFixed(2)),
+  };
+}
+
 export interface CadRequestPayload {
   images: UploadedImageBuffer[];
   description: string;
@@ -340,4 +470,296 @@ Correggi immediatamente l'errore (verifica i nomi dei parametri di @jscad/modeli
   }
 
   return parsed;
+}
+
+export interface PrintOptimizeRequestPayload {
+  useCase: string;
+  printerName: string;
+  printerEnclosed: boolean;
+  maxBedTempC: number;
+  nozzleMm: number;
+  nozzleMaterial: string;
+  buildPlate: string;
+  amsSystem: string;
+  availableFilaments: Array<{ id: string; name: string; materialType: string }>;
+  currentSlotFilaments: Array<{ slotIndex: number; filamentId: string; name: string; colorName: string }>;
+  geometryStats: {
+    widthMm: number;
+    depthMm: number;
+    heightMm: number;
+    volumeCm3: number;
+    bedContactAreaMm2: number;
+    overhangPercent45: number;
+    overhangPercent60: number;
+    stabilityRatio: number;
+    triangles: number;
+  } | null;
+  snapshotBase64?: string;
+  apiKeyOverride?: string;
+}
+
+export async function optimizePrintSettingsWithGemini(payload: PrintOptimizeRequestPayload) {
+  const ai = getGeminiClient(payload.apiKeyOverride);
+
+  const parts: Array<{ inlineData: { data: string; mimeType: string } } | { text: string }> = [];
+  if (payload.snapshotBase64) {
+    const cleanBase64 = payload.snapshotBase64.replace(/^data:image\/\w+;base64,/, '');
+    if (cleanBase64.length > 100) {
+      parts.push({
+        inlineData: {
+          data: cleanBase64,
+          mimeType: 'image/png',
+        },
+      });
+    }
+  }
+
+  const statsText = payload.geometryStats
+    ? `Dimensioni: ${payload.geometryStats.widthMm} × ${payload.geometryStats.depthMm} × ${payload.geometryStats.heightMm} mm
+Volume: ${payload.geometryStats.volumeCm3} cm³ | Triangoli: ${payload.geometryStats.triangles}
+Area appoggio piatto Z=0: ${payload.geometryStats.bedContactAreaMm2} mm² | Rapporto altezza/base: ${payload.geometryStats.stabilityRatio}
+Sbalzi > 45°: ${payload.geometryStats.overhangPercent45}% | Sbalzi critici > 60°: ${payload.geometryStats.overhangPercent60}%`
+    : 'Nessuna geometria analizzata al momento.';
+
+  const filamentsList = payload.availableFilaments
+    .map((f) => `- ${f.id}: ${f.name} (${f.materialType})`)
+    .join('\n');
+
+  const prompt = `Sei un ingegnere esperto di stampa 3D FDM specializzato nell'ecosistema Bambu Lab e Bambu Studio 2.x.
+Analizza i dati della stampante, la geometria del modello (e l'eventuale screenshot 3D allegato) e l'obiettivo dell'utente, poi proponi l'impostazione ottimale di stampa in JSON.
+
+HARDWARE DELL'UTENTE:
+- Stampante: ${payload.printerName} (${payload.printerEnclosed ? 'Camera chiusa' : 'Telaio aperto'}, piatto max ${payload.maxBedTempC} °C)
+- Ugello: ${payload.nozzleMm} mm (${payload.nozzleMaterial === 'hardened_steel' ? 'Acciaio temperato' : 'Acciaio inox'})
+- Piatto: ${payload.buildPlate}
+- Sistema multicolore: ${payload.amsSystem}
+- Slot attuali: ${payload.currentSlotFilaments.map((s) => `Slot ${s.slotIndex}: ${s.name} (${s.colorName})`).join(', ')}
+
+GEOMETRIA SUL PIATTO:
+${statsText}
+
+USO PREVISTO DALL'UTENTE:
+"${payload.useCase || 'Stampa generale ben riuscita, bilanciata e senza errori.'}"
+
+FILAMENTI DISPONIBILI IN LIBRERIA (scegli recommendedFilamentId ESCLUSIVAMENTE tra questi ID, rispettando i limiti della stampante!):
+${filamentsList}
+
+REGOLE FONDAMENTALI:
+1. Non consigliare mai ABS/ASA/PAHT-CF su stampanti aperte (es. A1 / A1 mini / P1P): in quel caso consiglia bambu-petg-hf o bambu-pla-tough.
+2. Non consigliare TPU 95A HF se l'utente usa AMS/AMS Lite senza specificarlo nei consigli (o proponi bambu-tpu-ams).
+3. I pesi strengthPercent + speedPercent + qualityPercent devono sommare a 100.
+4. Sii concreto, tecnico ma comprensibile in italiano.`;
+
+  parts.push({ text: prompt });
+
+  const response = await ai.models.generateContent({
+    model: GEMINI_MODEL,
+    contents: [{ role: 'user', parts }],
+    config: {
+      temperature: 0.2,
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          summary: {
+            type: Type.STRING,
+            description: 'Sintesi chiara della strategia di stampa consigliata (2-3 frasi in italiano).',
+          },
+          strengthPercent: { type: Type.NUMBER, description: 'Peso resistenza 0-100' },
+          speedPercent: { type: Type.NUMBER, description: 'Peso velocità 0-100' },
+          qualityPercent: { type: Type.NUMBER, description: 'Peso qualità 0-100' },
+          recommendedFilamentId: {
+            type: Type.STRING,
+            description: 'ID esatto dalla lista filamenti fornita.',
+          },
+          enableSupport: { type: Type.BOOLEAN },
+          supportType: {
+            type: Type.STRING,
+            enum: ['tree(auto)', 'normal(auto)'],
+          },
+          supportStyle: {
+            type: Type.STRING,
+            enum: ['tree_organic', 'tree_slim', 'snug', 'default'],
+          },
+          supportOnBuildPlateOnly: { type: Type.BOOLEAN },
+          brimType: {
+            type: Type.STRING,
+            enum: ['auto_brim', 'no_brim', 'outer_only'],
+          },
+          recommendedWallLoops: { type: Type.NUMBER },
+          recommendedInfillPercent: { type: Type.NUMBER },
+          recommendedInfillPattern: {
+            type: Type.STRING,
+            enum: ['gyroid', 'crosshatch', 'cubic', 'adaptivecubic', 'grid', 'rectilinear'],
+          },
+          orientationAdvice: {
+            type: Type.STRING,
+            description: 'Consiglio pratico sull’orientamento sul piatto (es. appoggiare la faccia più larga o ruotare per allineare i layer allo sforzo).',
+          },
+          tips: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: '2-4 consigli pratici mirati per Bambu Studio e la stampante scelta.',
+          },
+        },
+        required: [
+          'summary',
+          'strengthPercent',
+          'speedPercent',
+          'qualityPercent',
+          'recommendedFilamentId',
+          'enableSupport',
+          'supportType',
+          'supportStyle',
+          'supportOnBuildPlateOnly',
+          'brimType',
+          'recommendedWallLoops',
+          'recommendedInfillPercent',
+          'recommendedInfillPattern',
+          'orientationAdvice',
+          'tips',
+        ],
+      },
+    },
+  });
+
+  if (!response.text) {
+    throw new Error('Risposta vuota da Gemini durante l’ottimizzazione stampa.');
+  }
+  return JSON.parse(response.text);
+}
+
+export type ViewAngleRole = 'back' | 'left' | 'right';
+
+const ANGLE_META: Record<ViewAngleRole, { label: string; fileSlug: string; promptDesc: string }> = {
+  back: {
+    label: 'Retro',
+    fileSlug: 'retro',
+    promptDesc:
+      'EXACT REAR VIEW (180 degrees behind the object, looking straight at the back side at the same eye-level camera elevation and distance).',
+  },
+  left: {
+    label: 'Sinistra',
+    fileSlug: 'sinistra',
+    promptDesc:
+      'EXACT LEFT SIDE PROFILE VIEW (90 degrees rotated to show the left side of the object cleanly at the same eye-level camera elevation and distance).',
+  },
+  right: {
+    label: 'Destra',
+    fileSlug: 'destra',
+    promptDesc:
+      'EXACT RIGHT SIDE PROFILE VIEW (90 degrees rotated to show the right side of the object cleanly at the same eye-level camera elevation and distance).',
+  },
+};
+
+export interface GeneratedViewResult {
+  role: ViewAngleRole;
+  label: string;
+  mimeType: string;
+  base64: string;
+  fileName: string;
+}
+
+export async function generateMissingViewsWithGemini(params: {
+  images: UploadedImageBuffer[];
+  targetAngles: ViewAngleRole[];
+  apiKeyOverride?: string;
+}): Promise<{ views: GeneratedViewResult[]; modelUsed: string }> {
+  const ai = getGeminiClient(params.apiKeyOverride);
+
+  const angles = params.targetAngles.filter((a): a is ViewAngleRole => a in ANGLE_META);
+  if (angles.length === 0) {
+    throw new Error('Nessuna angolazione mancante da generare.');
+  }
+
+  const refParts = params.images.map((img) => ({
+    inlineData: {
+      data: img.buffer.toString('base64'),
+      mimeType: img.mimeType || 'image/jpeg',
+    },
+  }));
+
+  const envModel = process.env.GEMINI_IMAGE_MODEL?.trim();
+  const candidateModels = Array.from(
+    new Set(
+      [
+        envModel,
+        'gemini-2.5-flash-image',
+        'gemini-2.5-flash-image-preview',
+        'gemini-2.0-flash-exp-image-generation',
+      ].filter((m): m is string => Boolean(m))
+    )
+  );
+
+  const generateSingleAngle = async (
+    role: ViewAngleRole,
+    modelName: string
+  ): Promise<GeneratedViewResult> => {
+    const meta = ANGLE_META[role];
+    const prompt = `You are a professional 3D photogrammetry studio photographer creating a consistent multi-view turnaround sheet for 3D mesh reconstruction.
+Study the reference photo(s) carefully. Generate a photorealistic studio product photograph of THE EXACT SAME OBJECT from the following camera angle:
+${meta.promptDesc}
+
+STRICT REQUIREMENTS:
+- Preserve the EXACT same object geometry, silhouette, proportions, scale, colors, materials, textures, holes, and details consistent with the reference image(s).
+- Center the entire object cleanly inside the frame with generous margin (no cropped edges).
+- Place the object on a clean, uniform, plain light-gray/white studio background with soft, even shadowless lighting.
+- Do NOT include hands, fingers, extra props, watermarks, labels, or text.
+- Output ONLY the single requested camera view (not a collage or grid).`;
+
+    const response = await ai.models.generateContent({
+      model: modelName,
+      contents: [
+        {
+          role: 'user',
+          parts: [...refParts, { text: prompt }],
+        },
+      ],
+      config: {
+        responseModalities: ['IMAGE', 'TEXT'],
+        temperature: 0.25,
+      },
+    });
+
+    for (const candidate of response.candidates ?? []) {
+      for (const part of candidate.content?.parts ?? []) {
+        if (part.inlineData?.data) {
+          const mimeType = part.inlineData.mimeType || 'image/png';
+          const ext = mimeType.includes('jpeg') || mimeType.includes('jpg') ? 'jpg' : mimeType.includes('webp') ? 'webp' : 'png';
+          return {
+            role,
+            label: meta.label,
+            mimeType,
+            base64: part.inlineData.data,
+            fileName: `vista_${meta.fileSlug}_gemini.${ext}`,
+          };
+        }
+      }
+    }
+
+    throw new Error(`Il modello ${modelName} non ha restituito un'immagine per la vista ${meta.label}.`);
+  };
+
+  let lastError: unknown = null;
+  for (const modelName of candidateModels) {
+    try {
+      const views = await Promise.all(angles.map((role) => generateSingleAngle(role, modelName)));
+      return { views, modelUsed: modelName };
+    } catch (err) {
+      lastError = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      // Only fall back to another model if the model isn't found / not supported
+      const isModelUnavailable =
+        /not found|404|unsupported|not supported|permission|modality|invalid argument/i.test(msg);
+      if (!isModelUnavailable) {
+        throw err;
+      }
+    }
+  }
+
+  throw new Error(
+    `Impossibile generare le viste con Gemini Image (${candidateModels.join(', ')}): ${
+      lastError instanceof Error ? lastError.message : String(lastError)
+    }`
+  );
 }

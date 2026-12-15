@@ -181,3 +181,88 @@ export async function generateOrRefineCadApi(params: {
   }
   return data as CadGenerationResponse;
 }
+
+export interface GeminiPrintAdvice {
+  summary: string;
+  strengthPercent: number;
+  speedPercent: number;
+  qualityPercent: number;
+  recommendedFilamentId: string;
+  enableSupport: boolean;
+  supportType: 'tree(auto)' | 'normal(auto)';
+  supportStyle: 'tree_organic' | 'tree_slim' | 'snug' | 'default';
+  supportOnBuildPlateOnly: boolean;
+  brimType: 'auto_brim' | 'no_brim' | 'outer_only';
+  recommendedWallLoops: number;
+  recommendedInfillPercent: number;
+  recommendedInfillPattern: 'gyroid' | 'crosshatch' | 'cubic' | 'adaptivecubic' | 'grid' | 'rectilinear';
+  orientationAdvice: string;
+  tips: string[];
+}
+
+export async function optimizePrintWithGeminiApi(payload: Record<string, unknown>): Promise<GeminiPrintAdvice> {
+  const res = await fetch('/api/gemini/optimize-print', {
+    method: 'POST',
+    headers: buildAuthHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || 'Errore durante l’ottimizzazione stampa con Gemini.');
+  }
+  return data as GeminiPrintAdvice;
+}
+
+export type MissingViewAngle = 'back' | 'left' | 'right';
+
+export interface GeneratedViewFile {
+  role: MissingViewAngle;
+  label: string;
+  file: File;
+}
+
+export async function generateMissingViewsApi(
+  files: File[],
+  targetAngles: MissingViewAngle[]
+): Promise<{ views: GeneratedViewFile[]; modelUsed: string }> {
+  const formData = new FormData();
+  for (const file of files) {
+    formData.append('photos', file);
+  }
+  formData.append('targetAngles', JSON.stringify(targetAngles));
+
+  const res = await fetch('/api/gemini/generate-views', {
+    method: 'POST',
+    headers: buildAuthHeaders(),
+    body: formData,
+  });
+
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || 'Errore durante la generazione delle altre angolazioni con Gemini.');
+  }
+
+  const rawViews = Array.isArray(data?.views) ? data.views : [];
+  const views: GeneratedViewFile[] = rawViews.map(
+    (v: { role: MissingViewAngle; label: string; mimeType: string; base64: string; fileName: string }) => {
+      const bin = window.atob(v.base64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+      const file = new File([bytes], v.fileName || `vista_${v.role}.png`, {
+        type: v.mimeType || 'image/png',
+      });
+      return {
+        role: v.role,
+        label: v.label,
+        file,
+      };
+    }
+  );
+
+  return {
+    views,
+    modelUsed: String(data?.modelUsed || 'gemini-2.5-flash-image'),
+  };
+}

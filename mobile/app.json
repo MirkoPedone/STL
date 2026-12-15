@@ -1,0 +1,53 @@
+{
+  "expo": {
+    "name": "STL Forge 3D",
+    "slug": "stl-forge-3d",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#070A0F",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.stlforge3d.app",
+      "infoPlist": {
+        "NSCameraUsageDescription": "STL Forge 3D usa la fotocamera per scattare foto multi-angolazione degli oggetti da trasformare in modelli 3D.",
+        "NSPhotoLibraryUsageDescription": "STL Forge 3D accede alla libreria foto per importare immagini degli oggetti da convertire in 3D."
+      }
+    },
+    "android": {
+      "package": "com.stlforge3d.app",
+      "adaptiveIcon": {
+        "backgroundColor": "#0B1120",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "edgeToEdgeEnabled": true,
+      "predictiveBackGestureEnabled": true,
+      "permissions": [
+        "android.permission.CAMERA",
+        "android.permission.READ_MEDIA_IMAGES"
+      ]
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-sharing",
+      "expo-secure-store",
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Consenti a STL Forge 3D di usare la fotocamera per scattare le viste 3D."
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Consenti a STL Forge 3D di selezionare le foto dalla galleria."
+        }
+      ]
+    ]
+  }
+}
