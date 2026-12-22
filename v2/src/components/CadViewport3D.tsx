@@ -8,6 +8,10 @@ import {
   Grid3x3,
   LayoutGrid,
   Maximize2,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
   Plus,
   RotateCw,
   Trash2,
@@ -17,6 +21,7 @@ import type {
   MultiPlatePlan,
   PlatePartInstance,
 } from '../lib/platePacker';
+import { estimatePrintWeightGrams } from '../lib/workspaceState';
 
 const PART_COLORS = [0x38bdf8, 0xfb923c, 0x4ade80, 0xc084fc, 0xf472b6, 0xfacc15];
 
@@ -27,6 +32,8 @@ export const BED_PRESETS = [
   { id: 'large-300', label: '300 × 300 mm (Large Format)', x: 300, y: 300 },
   { id: 'large-400', label: '400 × 400 mm (Extra Large)', x: 400, y: 400 },
 ];
+
+type CameraViewAngle = 'iso' | 'top' | 'front' | 'side';
 
 interface CadViewport3DProps {
   plan: MultiPlatePlan | null;
@@ -42,6 +49,10 @@ interface CadViewport3DProps {
   onDuplicatePart: (instance: PlatePartInstance) => void;
   onMoveInstanceToPlate: (instanceId: string, targetPlateId: number) => void;
   onRemoveInstance: (instanceId: string) => void;
+  chatCollapsed?: boolean;
+  inspectorCollapsed?: boolean;
+  onToggleChatCollapsed?: () => void;
+  onToggleInspectorCollapsed?: () => void;
   versionTag?: string;
 }
 
@@ -204,7 +215,6 @@ function createSingleBuildPlateGroup(
     )
   );
 
-  // Floating Bambu-style plate badge at front edge
   const badge = createPlateLabelSprite(
     `${plate.label} · ${plate.items.length} pz`,
     isFocused,
@@ -230,6 +240,10 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
   onDuplicatePart,
   onMoveInstanceToPlate,
   onRemoveInstance,
+  chatCollapsed = false,
+  inspectorCollapsed = false,
+  onToggleChatCollapsed,
+  onToggleInspectorCollapsed,
   versionTag,
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -247,6 +261,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
   const [wireframe, setWireframe] = useState(false);
   const [showBounds, setShowBounds] = useState(false);
   const [loadingMeshes, setLoadingMeshes] = useState(false);
+  const [activeView, setActiveView] = useState<CameraViewAngle>('iso');
 
   const bedSelectId = useId();
   const movePlateSelectId = useId();
@@ -267,7 +282,6 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
   const selectedInstance =
     allInstances.find((i) => i.instanceId === selectedInstanceId) ?? null;
 
-  // Color map consistent by partName across copies
   const partColorMap = new Map<string, number>();
   for (const inst of allInstances) {
     if (!partColorMap.has(inst.partName)) {
@@ -275,15 +289,19 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     }
   }
 
-  const frameCameraOn = (target: number | 'all') => {
+  const totalVolumeCm3 = allInstances.reduce(
+    (sum, inst) => sum + (inst.partMeta.volumeCm3 || 0),
+    0
+  );
+  const weightEst = estimatePrintWeightGrams(totalVolumeCm3);
+
+  const frameCameraOn = (target: number | 'all', angle: CameraViewAngle = activeView) => {
     const cam = cameraRef.current;
     const ctrl = controlsRef.current;
     if (!cam || !ctrl) return;
 
     const focusPlates =
-      target === 'all'
-        ? plates
-        : plates.filter((p) => p.plateId === target);
+      target === 'all' ? plates : plates.filter((p) => p.plateId === target);
     const list = focusPlates.length > 0 ? focusPlates : plates;
 
     const box = new THREE.Box3();
@@ -310,16 +328,76 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     box.getSize(size);
     const span = Math.max(size.x, size.y, 140);
     const dist = span * 1.25;
+    const targetZ = Math.min(25, size.z * 0.38);
 
-    ctrl.target.set(center.x, center.y, Math.min(25, size.z * 0.35));
-    cam.position.set(center.x + dist * 0.42, center.y - dist * 0.92, dist * 0.78);
+    ctrl.target.set(center.x, center.y, targetZ);
+
+    if (angle === 'top') {
+      cam.up.set(0, 1, 0);
+      cam.position.set(center.x, center.y - 0.01, dist * 1.38);
+    } else if (angle === 'front') {
+      cam.up.set(0, 0, 1);
+      cam.position.set(center.x, center.y - dist * 1.32, targetZ + 4);
+    } else if (angle === 'side') {
+      cam.up.set(0, 0, 1);
+      cam.position.set(center.x + dist * 1.32, center.y, targetZ + 4);
+    } else {
+      cam.up.set(0, 0, 1);
+      cam.position.set(center.x + dist * 0.42, center.y - dist * 0.92, dist * 0.78);
+    }
+
     cam.near = Math.max(0.2, span / 800);
     cam.far = Math.max(8000, span * 25);
     cam.updateProjectionMatrix();
     ctrl.update();
   };
 
-  // Init scene once
+  // Global CAD keyboard shortcuts when not typing in form controls
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const el = e.target as HTMLElement | null;
+      const tag = el?.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        el?.isContentEditable ||
+        document.querySelector('dialog[open]')
+      ) {
+        return;
+      }
+
+      const key = e.key.toLowerCase();
+      if (key === 'f') {
+        e.preventDefault();
+        frameCameraOn(activePlateId, activeView);
+      } else if (key === 'w') {
+        e.preventDefault();
+        setWireframe((v) => !v);
+      } else if (key === 'b') {
+        e.preventDefault();
+        setShowBounds((v) => !v);
+      } else if (key === 'r' && selectedInstance) {
+        e.preventDefault();
+        onRotateInstance(selectedInstance.instanceId);
+      } else if (key === 'd' && selectedInstance) {
+        e.preventDefault();
+        onDuplicatePart(selectedInstance);
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedInstance && allInstances.length > 1) {
+        e.preventDefault();
+        onRemoveInstance(selectedInstance.instanceId);
+      } else if (e.key === 'Escape' && selectedInstance) {
+        onSelectInstance(null);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activePlateId, activeView, selectedInstance, allInstances.length]);
+
+  // Init Three.js scene once
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
@@ -388,12 +466,21 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     });
     ro.observe(host);
 
-    // Click-to-select instance on any plate
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
     let downPos: { x: number; y: number } | null = null;
+
     const onDown = (e: PointerEvent) => {
       if (e.button === 0) downPos = { x: e.clientX, y: e.clientY };
+    };
+    const onMove = (e: PointerEvent) => {
+      if (e.buttons !== 0 || meshesRef.current.size === 0) return;
+      const rect = renderer.domElement.getBoundingClientRect();
+      pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      raycaster.setFromCamera(pointer, camera);
+      const hits = raycaster.intersectObjects(Array.from(meshesRef.current.values()), false);
+      renderer.domElement.style.cursor = hits.length > 0 ? 'pointer' : 'grab';
     };
     const onUp = (e: PointerEvent) => {
       if (e.button !== 0 || !downPos) return;
@@ -410,13 +497,16 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         hits.length > 0 ? String(hits[0].object.userData.instanceId || '') : null
       );
     };
+
     renderer.domElement.addEventListener('pointerdown', onDown);
+    renderer.domElement.addEventListener('pointermove', onMove);
     renderer.domElement.addEventListener('pointerup', onUp);
 
     return () => {
       cancelAnimationFrame(animId);
       ro.disconnect();
       renderer.domElement.removeEventListener('pointerdown', onDown);
+      renderer.domElement.removeEventListener('pointermove', onMove);
       renderer.domElement.removeEventListener('pointerup', onUp);
       if (platesGroupRef.current) {
         disposeObject3D(platesGroupRef.current);
@@ -549,13 +639,11 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [plan, versionTag]);
 
-  // Reframe camera when activePlateId or versionTag or plate count changes
   useEffect(() => {
-    frameCameraOn(activePlateId);
+    frameCameraOn(activePlateId, activeView);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activePlateId, versionTag, plates.length, bedMm.x, bedMm.y]);
 
-  // Lightweight visual sync (selection highlight, wireframe, bounds, dimmed plate)
   useEffect(() => {
     for (const pl of plates) {
       for (const inst of pl.items) {
@@ -585,6 +673,17 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     <section className="viewport-pane" aria-label="Viewport 3D Multi-Piatto">
       <div className="viewport-toolbar">
         <div className="toolbar-group">
+          {onToggleChatCollapsed && (
+            <button
+              type="button"
+              className="btn-tool desktop-only-btn"
+              onClick={onToggleChatCollapsed}
+              title={chatCollapsed ? 'Mostra pannello Chat' : 'Espandi Viewport a sinistra'}
+              aria-label={chatCollapsed ? 'Mostra Chat' : 'Nascondi Chat'}
+            >
+              {chatCollapsed ? <PanelLeftOpen size={14} /> : <PanelLeftClose size={14} />}
+            </button>
+          )}
           <label htmlFor={bedSelectId} className="toolbar-label">
             Stampante:
           </label>
@@ -631,6 +730,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
             className={`btn-tool ${wireframe ? 'active' : ''}`}
             aria-pressed={wireframe}
             onClick={() => setWireframe((v) => !v)}
+            title="Wireframe (tasto W)"
           >
             <Grid3x3 size={14} aria-hidden="true" />
             <span>Wire</span>
@@ -640,6 +740,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
             className={`btn-tool ${showBounds ? 'active' : ''}`}
             aria-pressed={showBounds}
             onClick={() => setShowBounds((v) => !v)}
+            title="Bounding Box (tasto B)"
           >
             <Box size={14} aria-hidden="true" />
             <span>Box</span>
@@ -647,16 +748,28 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
           <button
             type="button"
             className="btn-tool"
-            onClick={() => frameCameraOn(activePlateId)}
+            onClick={() => frameCameraOn(activePlateId, activeView)}
+            title="Inquadra scena (tasto F)"
           >
             <Maximize2 size={14} aria-hidden="true" />
           </button>
+          {onToggleInspectorCollapsed && (
+            <button
+              type="button"
+              className="btn-tool desktop-only-btn"
+              onClick={onToggleInspectorCollapsed}
+              title={inspectorCollapsed ? 'Mostra Ispettore' : 'Espandi Viewport a destra'}
+              aria-label={inspectorCollapsed ? 'Mostra Ispettore' : 'Nascondi Ispettore'}
+            >
+              {inspectorCollapsed ? <PanelRightOpen size={14} /> : <PanelRightClose size={14} />}
+            </button>
+          )}
         </div>
       </div>
 
       {/* Bambu Studio-style Plate Tabs Strip */}
       {allInstances.length > 0 && (
-        <div className="plate-tabs-strip" role="tablist" aria-label="Selezione piatti di stampa">
+        <div className="plate-tabs-strip scroller-thin" role="tablist" aria-label="Selezione piatti di stampa">
           <button
             type="button"
             role="tab"
@@ -687,6 +800,45 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
 
       <div className="viewport-canvas-wrap">
         <div ref={hostRef} className="three-host" />
+
+        {/* Floating Camera Angle Presets (Top-Right) */}
+        <div className="camera-views-overlay" role="group" aria-label="Angolazioni telecamera">
+          {(
+            [
+              ['iso', 'Iso'],
+              ['top', 'Alto'],
+              ['front', 'Fronte'],
+              ['side', 'Lato'],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              className={`cam-view-btn ${activeView === id ? 'active' : ''}`}
+              onClick={() => {
+                setActiveView(id);
+                frameCameraOn(activePlateId, id);
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        {/* Live Print Mass & Volume HUD (Top-Left when model present) */}
+        {allInstances.length > 0 && !loadingMeshes && (
+          <div className="viewport-stats-hud">
+            <span>
+              {plates.length} {plates.length === 1 ? 'piatto' : 'piatti'} · {allInstances.length} pz
+            </span>
+            <span className="hud-sep">·</span>
+            <span>{totalVolumeCm3.toFixed(0)} cm³</span>
+            <span className="hud-sep">·</span>
+            <span title={`Stima stampa FDM ~25% infill (${weightEst.solidPlaGrams} g se 100% pieno)`}>
+              ~{weightEst.practicalPlaGrams} g PLA
+            </span>
+          </div>
+        )}
 
         {allInstances.length === 0 && (
           <div className="viewport-empty">
@@ -728,7 +880,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
                 type="button"
                 className="btn-tool"
                 onClick={() => onRotateInstance(selectedInstance.instanceId)}
-                title="Ruota di 90° sul piatto"
+                title="Ruota di 90° sul piatto (tasto R)"
               >
                 <RotateCw size={13} aria-hidden="true" />
                 <span>90°</span>
@@ -737,7 +889,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
                 type="button"
                 className="btn-tool"
                 onClick={() => onDuplicatePart(selectedInstance)}
-                title="Aggiungi una copia (crea un nuovo piatto se necessario)"
+                title="Aggiungi una copia (tasto D)"
               >
                 <Copy size={13} aria-hidden="true" />
                 <span>+1 copia</span>
@@ -766,7 +918,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
                   type="button"
                   className="btn-tool btn-tool-danger"
                   onClick={() => onRemoveInstance(selectedInstance.instanceId)}
-                  title="Rimuovi questa istanza dal piatto"
+                  title="Rimuovi questa copia (Canc / Backspace)"
                 >
                   <Trash2 size={13} aria-hidden="true" />
                 </button>

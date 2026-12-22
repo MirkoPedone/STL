@@ -143,6 +143,7 @@ export interface RunAgentTurnParams {
   userMessage: string;
   newImages: Array<{ buffer: Buffer; originalName: string; mimeType: string }>;
   newImageUrls?: string[];
+  baseVersion?: number;
   apiKeyOverride?: string;
   maxSteps?: number;
   signal?: AbortSignal;
@@ -150,23 +151,33 @@ export interface RunAgentTurnParams {
 }
 
 export async function runCadAgentTurn(params: RunAgentTurnParams): Promise<ProjectRecord> {
-  const { project, userMessage, newImages, newImageUrls, apiKeyOverride, signal, onEvent } = params;
+  const { project, userMessage, newImages, newImageUrls, baseVersion, apiKeyOverride, signal, onEvent } = params;
   const maxSteps = Math.min(10, Math.max(4, params.maxSteps ?? 8));
   const ai = getGeminiClient(apiKeyOverride);
 
-  const nextVersion = project.currentVersion + 1;
-  const latestVersion = project.versions[project.versions.length - 1];
+  const highestExisting = project.versions.reduce(
+    (mx, v) => Math.max(mx, v.version),
+    project.currentVersion
+  );
+  const nextVersion = highestExisting + 1;
+  const latestOfAll = project.versions[project.versions.length - 1];
+  const baseVersionRecord =
+    (typeof baseVersion === 'number'
+      ? project.versions.find((v) => v.version === baseVersion)
+      : undefined) ?? latestOfAll;
+  const branchedFromOlder =
+    Boolean(baseVersionRecord && latestOfAll && baseVersionRecord.version !== latestOfAll.version);
 
   const runCtx: AgentRunContext = {
     projectId: project.id,
     version: nextVersion,
     bedMm: project.bedMm,
-    latestCode: latestVersion?.code,
-    latestParts: latestVersion?.parts ?? [],
-    latestCombinedStlUrl: latestVersion?.combinedStlUrl,
-    latestCombinedStepUrl: latestVersion?.combinedStepUrl,
-    latestInspection: latestVersion?.inspection ?? null,
-    latestRenderUrl: latestVersion?.renderUrl,
+    latestCode: baseVersionRecord?.code,
+    latestParts: baseVersionRecord?.parts ?? [],
+    latestCombinedStlUrl: baseVersionRecord?.combinedStlUrl,
+    latestCombinedStepUrl: baseVersionRecord?.combinedStepUrl,
+    latestInspection: baseVersionRecord?.inspection ?? null,
+    latestRenderUrl: baseVersionRecord?.renderUrl,
     hasCompiled: false,
     hasInspected: false,
     hasRendered: false,
@@ -201,8 +212,12 @@ export async function runCadAgentTurn(params: RunAgentTurnParams): Promise<Proje
           .join('\n')}\n`
       : '';
 
-  const currentCodeBlock = latestVersion?.code
-    ? `\nCODICE build123d ATTUALE (Versione v${latestVersion.version}):\n\`\`\`python\n${latestVersion.code}\n\`\`\`\nParti attuali: ${latestVersion.parts
+  const currentCodeBlock = baseVersionRecord?.code
+    ? `\nCODICE build123d DI PARTENZA (Versione v${baseVersionRecord.version}${
+        branchedFromOlder
+          ? ` — NOTA CRITICA: l'utente è tornato indietro alla versione v${baseVersionRecord.version} per riprendere da questo punto! Ignora eventuali modifiche introdotte in versioni successive e applica la nuova richiesta partendo ESATTAMENTE dal codice di v${baseVersionRecord.version} qui sotto!`
+          : ''
+      }):\n\`\`\`python\n${baseVersionRecord.code}\n\`\`\`\nParti in v${baseVersionRecord.version}: ${baseVersionRecord.parts
         .map((p) => `${p.name} (${p.widthMm}×${p.depthMm}×${p.heightMm} mm)`)
         .join(', ')}\n`
     : '';
@@ -447,6 +462,8 @@ Procedi seguendo rigorosamente il workflow ingegneristico (chiarisci solo se c'�
     project.currentVersion = nextVersion;
     project.versions.push({
       version: nextVersion,
+      parentVersion: baseVersionRecord?.version,
+      note: userMessage.replace(/\s+/g, ' ').trim().slice(0, 100),
       createdAt: Date.now(),
       code: runCtx.latestCode,
       parts: runCtx.latestParts,

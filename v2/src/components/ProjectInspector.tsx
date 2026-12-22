@@ -4,9 +4,13 @@ import {
   CheckCircle2,
   Code2,
   Copy,
+  CornerUpLeft,
   Download,
   Expand,
   FileBox,
+  FileCode,
+  GitBranch,
+  History,
   Layers,
   LayoutGrid,
   Plus,
@@ -22,13 +26,17 @@ import type {
   PlatePartInstance,
 } from '../lib/platePacker';
 import { exportMultiPlate3mf, exportSinglePlateStl } from '../lib/bambu3mfLite';
+import { estimatePrintWeightGrams } from '../lib/workspaceState';
 
 interface ProjectInspectorProps {
   project: ProjectRecord | null;
   version: ProjectVersionSummary | null;
+  latestVersionNumber: number | null;
   plan: MultiPlatePlan | null;
   activePlateId: number | 'all';
   selectedInstanceId: string | null;
+  onSelectVersion: (version: number) => void;
+  onResumeFromVersion: (version: number) => void;
   onSelectPlate: (plateId: number | 'all') => void;
   onSelectInstance: (instanceId: string | null) => void;
   onAutoArrange: () => void;
@@ -40,17 +48,33 @@ interface ProjectInspectorProps {
   onAskAgentSplitForBed: (oversizedNames: string[]) => void;
   onOpenRenderLightbox: (url: string) => void;
   onRecompileCode: (code: string) => Promise<void>;
+  onNotify?: (msg: string) => void;
   recompiling: boolean;
   recompileError: string | null;
   agentRunning: boolean;
 }
 
+function formatVersionTime(ts: number): string {
+  if (!ts) return '';
+  try {
+    return new Date(ts).toLocaleTimeString('it-IT', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
 export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
   project,
   version,
+  latestVersionNumber,
   plan,
   activePlateId,
   selectedInstanceId,
+  onSelectVersion,
+  onResumeFromVersion,
   onSelectPlate,
   onSelectInstance,
   onAutoArrange,
@@ -62,12 +86,14 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
   onAskAgentSplitForBed,
   onOpenRenderLightbox,
   onRecompileCode,
+  onNotify,
   recompiling,
   recompileError,
   agentRunning,
 }) => {
   const [editableCode, setEditableCode] = useState(version?.code || '');
   const [exportingKey, setExportingKey] = useState<string | null>(null);
+  const [codeCopied, setCodeCopied] = useState(false);
 
   useEffect(() => {
     setEditableCode(version?.code || '');
@@ -75,13 +101,13 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
 
   if (!project || !version) {
     return (
-      <aside className="inspector-pane" aria-label="Ispettore Piatti, Metrologia ed Export">
+      <aside className="inspector-pane scroller-thin" aria-label="Ispettore Piatti, Versioni ed Export">
         <div className="inspector-empty">
           <Layers size={24} aria-hidden="true" />
-          <h3>Piatti &amp; Ispettore Ingegneristico</h3>
+          <h3>Versioni, Piatti &amp; Export</h3>
           <p>
-            Appena l’agente compila il pezzo, qui potrai gestire automaticamente <strong>più piatti di stampa</strong>{' '}
-            (stile Bambu Studio), ispezionare la <strong>scheda a 4 viste</strong> e scaricare{' '}
+            Appena l’agente compila il pezzo, qui potrai <strong>navigare tra le versioni</strong> e ripartire da
+            qualsiasi punto, organizzare <strong>più piatti di stampa</strong> (stile Bambu Studio) e scaricare{' '}
             <strong>.STL</strong>, <strong>.STEP</strong> e <strong>.3MF multi-piatto</strong>.
           </p>
         </div>
@@ -92,6 +118,9 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
   const inspection = version.inspection;
   const plates = plan?.plates ?? [];
   const totalCopies = plan?.totalCopies ?? 0;
+  const isOlderVersion =
+    latestVersionNumber !== null && version.version !== latestVersionNumber;
+
   const oversizedParts = Array.from(
     new Set(
       plates
@@ -105,7 +134,8 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
     if (!plan || exportingKey) return;
     setExportingKey('all-3mf');
     try {
-      await exportMultiPlate3mf(project.title, plan);
+      const res = await exportMultiPlate3mf(`${project.title}_v${version.version}`, plan);
+      onNotify?.(`Esportato ${res.fileName} (${res.plateCount} piatti)`);
     } finally {
       setExportingKey(null);
     }
@@ -115,7 +145,12 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
     if (!plan || exportingKey) return;
     setExportingKey(`plate-3mf-${plate.plateId}`);
     try {
-      await exportMultiPlate3mf(project.title, plan, plate.plateId);
+      const res = await exportMultiPlate3mf(
+        `${project.title}_v${version.version}`,
+        plan,
+        plate.plateId
+      );
+      onNotify?.(`Esportato ${res.fileName}`);
     } finally {
       setExportingKey(null);
     }
@@ -125,21 +160,116 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
     if (exportingKey) return;
     setExportingKey(`plate-stl-${plate.plateId}`);
     try {
-      await exportSinglePlateStl(project.title, plate);
+      await exportSinglePlateStl(`${project.title}_v${version.version}`, plate);
+      onNotify?.(`Esportato STL Piatto ${plate.plateId}`);
     } finally {
       setExportingKey(null);
     }
   };
 
+  const handleDownloadPython = () => {
+    const blob = new Blob([editableCode], { type: 'text/x-python;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const slug =
+      project.title.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'model';
+    a.href = url;
+    a.download = `${slug}_v${version.version}.py`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    onNotify?.(`Script Python v${version.version} scaricato`);
+  };
+
   return (
-    <aside className="inspector-pane" aria-label="Ispettore Piatti, Metrologia ed Export">
+    <aside className="inspector-pane scroller-thin" aria-label="Ispettore Versioni, Piatti, Metrologia ed Export">
+      {/* 0. Project Version History & Time-Travel Card */}
+      <section className={`insp-card version-history-card ${isOlderVersion ? 'is-time-travel' : ''}`}>
+        <div className="insp-card-header">
+          <h3 className="heading-with-icon">
+            <History size={14} aria-hidden="true" />
+            <span>Versioni ({project.versions.length})</span>
+          </h3>
+          <span className="mono-badge">
+            v{version.version}
+            {isOlderVersion ? ` su v${latestVersionNumber}` : ' · ultima'}
+          </span>
+        </div>
+
+        <div className="version-timeline-chips" role="tablist" aria-label="Versioni del progetto">
+          {project.versions.map((v) => {
+            const active = v.version === version.version;
+            const branched =
+              typeof v.parentVersion === 'number' && v.parentVersion !== v.version - 1;
+            return (
+              <button
+                key={v.version}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                className={`ver-chip ${active ? 'active' : ''}`}
+                onClick={() => onSelectVersion(v.version)}
+                title={
+                  v.note
+                    ? `v${v.version}${v.parentVersion ? ` (da v${v.parentVersion})` : ''}: ${v.note}`
+                    : `Versione v${v.version}`
+                }
+              >
+                <span>v{v.version}</span>
+                {branched && (
+                  <span className="ver-branch-tag">↱v{v.parentVersion}</span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="version-active-meta">
+          <div className="version-meta-line">
+            {version.parentVersion && (
+              <span className="ver-parent-pill">
+                <GitBranch size={11} aria-hidden="true" /> da v{version.parentVersion}
+              </span>
+            )}
+            {version.createdAt > 0 && (
+              <span className="mono-dim">ore {formatVersionTime(version.createdAt)}</span>
+            )}
+            <span className="mono-dim">
+              · {version.parts.length} {version.parts.length === 1 ? 'parte' : 'parti'}
+            </span>
+          </div>
+          {version.note && <p className="version-note-text">&ldquo;{version.note}&rdquo;</p>}
+        </div>
+
+        {isOlderVersion && latestVersionNumber !== null && (
+          <div className="version-branch-actions">
+            <button
+              type="button"
+              className="btn-primary btn-sm"
+              disabled={agentRunning}
+              onClick={() => onResumeFromVersion(version.version)}
+            >
+              <GitBranch size={13} aria-hidden="true" />
+              <span>Riprendi e modifica da v{version.version}</span>
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              onClick={() => onSelectVersion(latestVersionNumber)}
+            >
+              <CornerUpLeft size={13} aria-hidden="true" />
+              <span>v{latestVersionNumber}</span>
+            </button>
+          </div>
+        )}
+      </section>
+
       {/* 1. Bambu Studio-Style Multi-Plate Manager */}
       {plan && (
         <section className="insp-card">
           <div className="insp-card-header">
-            <h3>
-              Piatti di stampa ({plates.length})
-            </h3>
+            <h3>Piatti di stampa ({plates.length})</h3>
             <div className="plate-header-actions">
               <button
                 type="button"
@@ -171,6 +301,12 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
           <div className="plates-manager-list">
             {plates.map((plate) => {
               const isSelected = activePlateId === plate.plateId;
+              const plateVol = plate.items.reduce(
+                (s, it) => s + (it.partMeta.volumeCm3 || 0),
+                0
+              );
+              const plateWeight = estimatePrintWeightGrams(plateVol);
+
               return (
                 <div
                   key={plate.plateId}
@@ -185,7 +321,9 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
                       onClick={() => onSelectPlate(isSelected ? 'all' : plate.plateId)}
                     >
                       <strong>{plate.label}</strong>
-                      <span className="mono-dim">{plate.utilizationPct}% area</span>
+                      <span className="mono-dim">
+                        {plate.utilizationPct}% · ~{plateWeight.practicalPlaGrams}g
+                      </span>
                     </button>
                     <span className={`mini-badge ${plate.overflow ? 'badge-err' : 'badge-ok'}`}>
                       {plate.overflow ? 'Fuori piatto' : 'OK'}
@@ -227,7 +365,7 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
                             <button
                               type="button"
                               className="mini-icon-btn"
-                              title="Ruota 90°"
+                              title="Ruota 90° (tasto R)"
                               aria-label={`Ruota ${inst.partName} di 90 gradi`}
                               onClick={() => onRotateInstance(inst.instanceId)}
                             >
@@ -236,7 +374,7 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
                             <button
                               type="button"
                               className="mini-icon-btn"
-                              title="Duplica (+1 copia)"
+                              title="Duplica (+1 copia · tasto D)"
                               aria-label={`Duplica ${inst.partName}`}
                               onClick={() => onDuplicatePart(inst)}
                             >
@@ -343,40 +481,43 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
       {/* 2. Individual Part STL + STEP CAD Downloads */}
       <section className="insp-card">
         <div className="insp-card-header">
-          <h3>File CAD Singoli (STL · STEP)</h3>
+          <h3>File CAD Singoli (v{version.version})</h3>
           <span className="mono-badge">
             {version.parts.length} {version.parts.length === 1 ? 'parte' : 'parti'}
           </span>
         </div>
 
         <div className="export-parts-list">
-          {version.parts.map((p) => (
-            <div key={p.name} className="export-part-row">
-              <div className="export-part-info">
-                <strong>{p.name}</strong>
-                <span className="mono-dim">
-                  {p.widthMm} × {p.depthMm} × {p.heightMm} mm · {p.volumeCm3} cm³
-                </span>
+          {version.parts.map((p) => {
+            const wEst = estimatePrintWeightGrams(p.volumeCm3);
+            return (
+              <div key={p.name} className="export-part-row">
+                <div className="export-part-info">
+                  <strong>{p.name}</strong>
+                  <span className="mono-dim">
+                    {p.widthMm} × {p.depthMm} × {p.heightMm} mm · ~{wEst.practicalPlaGrams}g PLA
+                  </span>
+                </div>
+                <div className="export-part-btns">
+                  <a className="btn-dl" href={p.stlUrl} download={p.stlFile}>
+                    <Download size={12} aria-hidden="true" />
+                    <span>STL</span>
+                  </a>
+                  <a className="btn-dl btn-dl-step" href={p.stepUrl} download={p.stepFile}>
+                    <FileBox size={12} aria-hidden="true" />
+                    <span>STEP</span>
+                  </a>
+                </div>
               </div>
-              <div className="export-part-btns">
-                <a className="btn-dl" href={p.stlUrl} download={p.stlFile}>
-                  <Download size={12} aria-hidden="true" />
-                  <span>STL</span>
-                </a>
-                <a className="btn-dl btn-dl-step" href={p.stepUrl} download={p.stepFile}>
-                  <FileBox size={12} aria-hidden="true" />
-                  <span>STEP</span>
-                </a>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
 
         {version.parts.length > 1 && version.combinedStepUrl && (
           <a
             className="btn-secondary btn-sm btn-link"
             href={version.combinedStepUrl}
-            download="assembly_plate.step"
+            download={`assembly_v${version.version}.step`}
           >
             <FileBox size={13} aria-hidden="true" />
             <span>Scarica Assieme completo (.STEP)</span>
@@ -403,7 +544,7 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
             className="sheet-preview-btn"
             onClick={() => onOpenRenderLightbox(version.renderUrl!)}
           >
-            <img src={version.renderUrl} alt="Scheda ingegneristica a 4 viste" />
+            <img src={version.renderUrl} alt="Scheda ingegneristica a 4 viste" loading="lazy" />
           </button>
         </section>
       )}
@@ -471,14 +612,45 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
       <details className="insp-card code-disclosure">
         <summary>
           <Code2 size={14} aria-hidden="true" />
-          <span>Codice Parametrico Python (build123d)</span>
+          <span>Codice Python build123d (v{version.version})</span>
         </summary>
         <div className="code-disclosure-body">
+          <div className="code-editor-toolbar">
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              onClick={() => {
+                navigator.clipboard?.writeText(editableCode).catch(() => {});
+                setCodeCopied(true);
+                setTimeout(() => setCodeCopied(false), 1200);
+                onNotify?.('Codice Python copiato');
+              }}
+            >
+              <Copy size={12} aria-hidden="true" />
+              <span>{codeCopied ? 'Copiato' : 'Copia'}</span>
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              onClick={handleDownloadPython}
+            >
+              <FileCode size={12} aria-hidden="true" />
+              <span>Scarica .py</span>
+            </button>
+          </div>
           <textarea
-            className="python-editor"
+            className="python-editor scroller-thin"
             rows={14}
             value={editableCode}
             onChange={(e) => setEditableCode(e.target.value)}
+            onKeyDown={(e) => {
+              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                e.preventDefault();
+                if (!recompiling && editableCode.trim()) {
+                  void onRecompileCode(editableCode);
+                }
+              }
+            }}
             spellCheck={false}
             aria-label="Codice Python build123d modificabile"
           />
@@ -489,13 +661,14 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
             type="button"
             className="btn-primary btn-sm"
             disabled={recompiling || !editableCode.trim()}
-            onClick={() => onRecompileCode(editableCode)}
+            onClick={() => void onRecompileCode(editableCode)}
+            title="Ricompila creando una nuova versione (Cmd+Invio)"
           >
             <RefreshCw size={13} className={recompiling ? 'spin' : ''} aria-hidden="true" />
             <span>
               {recompiling
                 ? 'Compilazione OpenCASCADE...'
-                : 'Ricompila STL + STEP + 4 viste'}
+                : `Ricompila come v${(latestVersionNumber ?? version.version) + 1} (⌘↵)`}
             </span>
           </button>
         </div>

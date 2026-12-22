@@ -88,6 +88,8 @@ export interface CadParameterItem {
 
 export interface ProjectVersionSummary {
   version: number;
+  parentVersion?: number;
+  note?: string;
   createdAt: number;
   code: string;
   parts: CompiledPartMeta[];

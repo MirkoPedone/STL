@@ -1,14 +1,18 @@
-import React, { useEffect, useId, useRef, useState } from 'react';
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowDown,
   ArrowUp,
   Bot,
+  Check,
   ChevronDown,
   Copy,
   Eraser,
+  GitBranch,
   HelpCircle,
   ImagePlus,
+  Loader2,
+  Pencil,
   Plus,
   RotateCcw,
   Send,
@@ -37,6 +41,11 @@ interface AttachedFile {
 interface AgentChatPaneProps {
   project: ProjectRecord | null;
   projectList: ProjectListItem[];
+  hydrating: boolean;
+  viewedVersion: number | null;
+  latestVersionNumber: number | null;
+  focusComposerTick?: number;
+  initialScrollTop?: number;
   running: boolean;
   liveStatus: string;
   liveSteps: LiveToolStep[];
@@ -44,23 +53,39 @@ interface AgentChatPaneProps {
   error: string | null;
   onSelectProject: (id: string) => void;
   onNewProject: () => void;
+  onRenameProject: (projectId: string, newTitle: string) => Promise<void>;
   onDeleteProject: (id: string) => void;
+  onSelectVersion: (version: number) => void;
+  onReturnToLatestVersion?: () => void;
+  onScrollPositionChange?: (scrollTop: number) => void;
   onSendMessage: (message: string, files: File[]) => void;
   onAbortRun: () => void;
   onOpenRenderLightbox: (url: string) => void;
 }
 
 const EXAMPLE_PROMPTS = [
-  'Tagliapalle dango cutter Ø24 mm (2 parti): Base 300×288×22 mm con 12 scanalature semicircolari R=12 mm e sponde laterali 20×34 mm; Coperchio 150×286×22 mm con 12 scanalature speculari e 2 maniglie 140×20×20 mm smussate.',
+  'Tagliapalle per impasto (dango cutter) Ø 36 mm in 2 parti: Base 300×288×28 mm con 8 scanalature semicircolari R=18 mm (passo 36 mm, creste vive) e sponde laterali 20×40 mm; Coperchio 150×286×28 mm con 8 scanalature speculari R=18 mm e 2 maniglie 140×20×20 mm smussate.',
   'Staffa a L rinforzata 80×50×50 mm spessore 5 mm con 2 fori passanti M5 svasati sulla base, 1 asola 20×6 mm sulla parete verticale e 2 nervature triangolari laterali.',
   'Custodia in 2 parti (scatola + coperchio a incastro con gioco 0.35 mm) interna 90×60×28 mm, pareti 3 mm, 4 colonnine con fori per inserti termici M3.',
 ];
 
+function formatTimeHHMM(ts: number): string {
+  if (!ts) return '';
+  try {
+    return new Date(ts).toLocaleTimeString('it-IT', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
 /**
- * Lightweight inline formatting for assistant summaries (bold **...**, inline `code`, bullet lines).
+ * Inline formatting (**bold**, *italic*, `code`).
  */
 function renderInlineFormatted(line: string): React.ReactNode[] {
-  const tokens = line.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+  const tokens = line.split(/(\*\*[^*]+\*\*|`[^`]+`|\*[^*\s][^*]*\*)/g);
   return tokens.map((tok, i) => {
     if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
       return <strong key={i}>{tok.slice(2, -2)}</strong>;
@@ -72,47 +97,190 @@ function renderInlineFormatted(line: string): React.ReactNode[] {
         </code>
       );
     }
+    if (tok.startsWith('*') && tok.endsWith('*') && tok.length > 2) {
+      return <em key={i}>{tok.slice(1, -1)}</em>;
+    }
     return <React.Fragment key={i}>{tok}</React.Fragment>;
   });
 }
 
+function parseTableCells(row: string): string[] {
+  const trimmed = row.trim().replace(/^\|/, '').replace(/\|$/, '');
+  return trimmed.split('|').map((c) => c.trim());
+}
+
+function isTableSeparatorRow(row: string): boolean {
+  const cells = parseTableCells(row);
+  return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+}
+
+/**
+ * Structured Markdown renderer supporting headings, tables, fenced code blocks,
+ * numbered & bulleted lists, and inline emphasis without external dependencies.
+ */
 function FormattedMessageText({ text }: { text: string }) {
+  const [copiedBlockIdx, setCopiedBlockIdx] = useState<number | null>(null);
   const lines = text.split('\n');
-  return (
-    <div className="msg-body-rich">
-      {lines.map((rawLine, idx) => {
-        const trimmed = rawLine.trim();
-        if (!trimmed) return <div key={idx} className="msg-line-gap" />;
-        if (trimmed.startsWith('### ')) {
-          return (
-            <h4 key={idx} className="msg-h4">
-              {renderInlineFormatted(trimmed.slice(4))}
-            </h4>
-          );
-        }
-        if (/^[-*•]\s+/.test(trimmed)) {
-          return (
-            <div key={idx} className="msg-bullet-line">
-              <span className="msg-bullet-dot" aria-hidden="true">
-                •
-              </span>
-              <span>{renderInlineFormatted(trimmed.replace(/^[-*•]\s+/, ''))}</span>
-            </div>
-          );
-        }
-        return (
-          <p key={idx} className="msg-p">
-            {renderInlineFormatted(rawLine)}
-          </p>
-        );
-      })}
-    </div>
-  );
+  const blocks: React.ReactNode[] = [];
+
+  let i = 0;
+  while (i < lines.length) {
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+
+    if (!trimmed) {
+      blocks.push(<div key={`gap_${i}`} className="msg-line-gap" />);
+      i++;
+      continue;
+    }
+
+    // 1. Fenced code block ```lang ... ```
+    if (trimmed.startsWith('```')) {
+      const lang = trimmed.slice(3).trim() || 'code';
+      const codeLines: string[] = [];
+      const blockStart = i;
+      i++;
+      while (i < lines.length && !lines[i].trim().startsWith('```')) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++; // skip closing ```
+      const codeContent = codeLines.join('\n');
+      blocks.push(
+        <div key={`code_${blockStart}`} className="md-code-block">
+          <div className="md-code-header">
+            <span>{lang}</span>
+            <button
+              type="button"
+              className="msg-micro-btn"
+              onClick={() => {
+                navigator.clipboard?.writeText(codeContent).catch(() => {});
+                setCopiedBlockIdx(blockStart);
+                setTimeout(
+                  () => setCopiedBlockIdx((c) => (c === blockStart ? null : c)),
+                  1200
+                );
+              }}
+            >
+              <Copy size={11} aria-hidden="true" />
+              <span>{copiedBlockIdx === blockStart ? 'Copiato' : 'Copia'}</span>
+            </button>
+          </div>
+          <pre>
+            <code>{codeContent}</code>
+          </pre>
+        </div>
+      );
+      continue;
+    }
+
+    // 2. Markdown table
+    if (
+      trimmed.includes('|') &&
+      i + 1 < lines.length &&
+      lines[i + 1].trim().includes('|') &&
+      isTableSeparatorRow(lines[i + 1].trim())
+    ) {
+      const tableStart = i;
+      const headers = parseTableCells(trimmed);
+      i += 2; // skip header + separator
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].trim().includes('|') && lines[i].trim() !== '') {
+        rows.push(parseTableCells(lines[i]));
+        i++;
+      }
+      blocks.push(
+        <div
+          key={`tbl_${tableStart}`}
+          className="md-table-wrap scroller-thin"
+          tabIndex={0}
+          role="region"
+          aria-label="Tabella quote e parametri"
+        >
+          <table className="md-table">
+            <thead>
+              <tr>
+                {headers.map((h, hIdx) => (
+                  <th key={hIdx} scope="col">
+                    {renderInlineFormatted(h)}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r, rIdx) => (
+                <tr key={rIdx}>
+                  {headers.map((_h, cIdx) => (
+                    <td key={cIdx}>{renderInlineFormatted(r[cIdx] ?? '')}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+      continue;
+    }
+
+    // 3. Headings
+    const headingMatch = trimmed.match(/^(#{2,4})\s+(.+)$/);
+    if (headingMatch) {
+      blocks.push(
+        <h4 key={`h_${i}`} className="msg-h4">
+          {renderInlineFormatted(headingMatch[2])}
+        </h4>
+      );
+      i++;
+      continue;
+    }
+
+    // 4. Ordered list item (1. ...)
+    const orderedMatch = trimmed.match(/^(\d+)\.\s+(.+)$/);
+    if (orderedMatch) {
+      blocks.push(
+        <div key={`ol_${i}`} className="msg-bullet-line">
+          <span className="msg-num-dot">{orderedMatch[1]}.</span>
+          <span>{renderInlineFormatted(orderedMatch[2])}</span>
+        </div>
+      );
+      i++;
+      continue;
+    }
+
+    // 5. Unordered bullet item (- / * / •)
+    if (/^[-*•]\s+/.test(trimmed)) {
+      blocks.push(
+        <div key={`ul_${i}`} className="msg-bullet-line">
+          <span className="msg-bullet-dot" aria-hidden="true">
+            •
+          </span>
+          <span>{renderInlineFormatted(trimmed.replace(/^[-*•]\s+/, ''))}</span>
+        </div>
+      );
+      i++;
+      continue;
+    }
+
+    // 6. Standard paragraph
+    blocks.push(
+      <p key={`p_${i}`} className="msg-p">
+        {renderInlineFormatted(rawLine)}
+      </p>
+    );
+    i++;
+  }
+
+  return <div className="msg-body-rich">{blocks}</div>;
 }
 
 export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
   project,
   projectList,
+  hydrating,
+  viewedVersion,
+  latestVersionNumber,
+  focusComposerTick,
+  initialScrollTop,
   running,
   liveStatus,
   liveSteps,
@@ -120,7 +288,11 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
   error,
   onSelectProject,
   onNewProject,
+  onRenameProject,
   onDeleteProject,
+  onSelectVersion,
+  onReturnToLatestVersion,
+  onScrollPositionChange,
   onSendMessage,
   onAbortRun,
   onOpenRenderLightbox,
@@ -139,15 +311,36 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
+  // Project rename & safe 2-step delete states
+  const [isRenaming, setIsRenaming] = useState(false);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [confirmingDelete, setConfirmingDelete] = useState(false);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
   const formRef = useRef<HTMLFormElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const feedRef = useRef<HTMLDivElement | null>(null);
   const feedEndRef = useRef<HTMLDivElement | null>(null);
   const lastCompEndRef = useRef<number | null>(null);
+  const restoredForProjectRef = useRef<string | null>(null);
+  const prevMsgCountRef = useRef<number>(0);
 
   const projectSelectId = useId();
   const promptInputId = useId();
+
+  // Reset rename / delete confirmations when project changes
+  useEffect(() => {
+    setIsRenaming(false);
+    setConfirmingDelete(false);
+  }, [project?.id]);
+
+  // Focus composer when user clicks "Riprendi da questa versione" in Inspector
+  useEffect(() => {
+    if (focusComposerTick && focusComposerTick > 0) {
+      textareaRef.current?.focus();
+    }
+  }, [focusComposerTick]);
 
   // Persist current unsent draft as user types
   useEffect(() => {
@@ -166,12 +359,32 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, []);
 
-  // Auto-scroll feed unless user intentionally scrolled up
+  // Restore exact chat scroll position when project loads (e.g. after F5 refresh!)
+  useLayoutEffect(() => {
+    const el = feedRef.current;
+    if (!el || !project) return;
+    if (restoredForProjectRef.current !== project.id) {
+      restoredForProjectRef.current = project.id;
+      prevMsgCountRef.current = project.messages.length;
+      if (typeof initialScrollTop === 'number' && initialScrollTop > 0) {
+        el.scrollTop = initialScrollTop;
+      } else {
+        el.scrollTop = el.scrollHeight;
+      }
+    }
+  }, [project, initialScrollTop]);
+
+  // Auto-scroll smoothly ONLY when new messages/live steps arrive during active conversation
   useEffect(() => {
-    if (!showScrollBottom) {
+    if (!project && !running) return;
+    const msgCount = project?.messages.length ?? 0;
+    const hasNewActivity = running || msgCount > prevMsgCountRef.current;
+    prevMsgCountRef.current = msgCount;
+
+    if (hasNewActivity && !showScrollBottom) {
       feedEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
-  }, [project?.messages.length, liveSteps.length, liveThought, running, showScrollBottom]);
+  }, [project, project?.messages.length, liveSteps.length, liveThought, running, showScrollBottom]);
 
   const stashCurrentUnsentAsDraft = (textToSave: string) => {
     const trimmed = textToSave.trim();
@@ -185,6 +398,7 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     setShowScrollBottom(distanceFromBottom > 90);
+    onScrollPositionChange?.(Math.round(el.scrollTop));
   };
 
   const addImageFiles = (files: File[]) => {
@@ -215,21 +429,17 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
   };
 
   const handleNavigateHistory = (direction: 'up' | 'down') => {
-    // If leaving a freshly typed unsent draft for the first time, also record it into history
-    // so it survives future edits and page reloads!
-    let workingEntries = historyEntries;
     if (direction === 'up' && historyCursor === -1 && input.trim().length >= 3) {
       const alreadyLast =
-        workingEntries.length > 0 &&
-        workingEntries[workingEntries.length - 1].text.trim() === input.trim();
+        historyEntries.length > 0 &&
+        historyEntries[historyEntries.length - 1].text.trim() === input.trim();
       if (!alreadyLast) {
-        // Keep live draft stashed for Down-arrow restoration AND save it as a draft entry behind the step
         stashedDraftRef.current = input;
       }
     }
 
     const res = stepPromptHistory({
-      entries: workingEntries,
+      entries: historyEntries,
       cursor: historyCursor,
       currentText: input,
       stashedDraft: stashedDraftRef.current,
@@ -241,8 +451,6 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
     setHistoryCursor(res.cursor);
     setInput(res.text);
 
-    // Smart caret placement so repeated Up/Down presses work effortlessly on multiline prompts:
-    // Up -> caret at 0 (first line); Down -> caret at end (last line)
     requestAnimationFrame(() => {
       const ta = textareaRef.current;
       if (!ta) return;
@@ -275,6 +483,7 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
     if (input.trim().length >= 3) {
       stashCurrentUnsentAsDraft(input);
     }
+    restoredForProjectRef.current = null;
     onSelectProject(id);
   };
 
@@ -282,7 +491,28 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
     if (input.trim().length >= 3) {
       stashCurrentUnsentAsDraft(input);
     }
+    restoredForProjectRef.current = null;
     onNewProject();
+  };
+
+  const startRenaming = () => {
+    if (!project) return;
+    setRenameDraft(project.title);
+    setIsRenaming(true);
+    setConfirmingDelete(false);
+    requestAnimationFrame(() => {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    });
+  };
+
+  const commitRename = async () => {
+    if (!project) return;
+    const trimmed = renameDraft.trim();
+    setIsRenaming(false);
+    if (trimmed && trimmed !== project.title) {
+      await onRenameProject(project.id, trimmed);
+    }
   };
 
   const submitCurrent = (overrideText?: string) => {
@@ -293,7 +523,6 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
       setHistoryEntries((prev) => recordPromptHistoryEntry(prev, text, 'sent'));
     }
 
-    // If user had a different unsent stashed draft before browsing history and submitting an older item, keep the stashed draft too!
     if (
       overrideText === undefined &&
       historyCursor !== -1 &&
@@ -325,7 +554,6 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
   const handleTextareaKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     const ta = e.currentTarget;
 
-    // 1. IME-safe Enter to send (Shift+Enter inserts newline)
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -339,7 +567,6 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
       return;
     }
 
-    // 2. Escape restores live unsent draft when browsing history
     if (e.key === 'Escape' && historyCursor !== -1) {
       e.preventDefault();
       setInput(stashedDraftRef.current);
@@ -347,7 +574,6 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
       return;
     }
 
-    // 3. ArrowUp: recall previous sent prompt or unsent draft
     if (e.key === 'ArrowUp' && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
       const selStart = ta.selectionStart ?? 0;
       const selEnd = ta.selectionEnd ?? 0;
@@ -361,7 +587,6 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
       return;
     }
 
-    // 4. ArrowDown: step forward in history back toward live unsent draft
     if (e.key === 'ArrowDown' && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
       if (historyCursor === -1) return;
       const selStart = ta.selectionStart ?? 0;
@@ -400,50 +625,131 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
 
   return (
     <aside className="chat-pane" aria-label="Chat Agente CAD">
-      {/* Top Project Bar */}
+      {/* Top Project Bar with Inline Rename & Safe Delete */}
       <div className="pane-top-bar">
-        <label htmlFor={projectSelectId} className="visually-hidden">
-          Seleziona progetto salvato
-        </label>
-        <select
-          id={projectSelectId}
-          className="project-select"
-          value={project?.id || ''}
-          onChange={(e) => {
-            if (e.target.value) handleSwitchProject(e.target.value);
-          }}
-        >
-          <option value="">
-            {project ? project.title : 'Nuovo progetto CAD...'}
-          </option>
-          {projectList.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.title} (v{p.currentVersion} · {p.partCount}{' '}
-              {p.partCount === 1 ? 'parte' : 'parti'})
-            </option>
-          ))}
-        </select>
-        <button
-          type="button"
-          className="btn-secondary btn-sm"
-          onClick={handleStartNewProject}
-          disabled={running}
-          title="Inizia un nuovo progetto CAD"
-        >
-          <Plus size={14} aria-hidden="true" />
-          <span>Nuovo</span>
-        </button>
-        {project && (
-          <button
-            type="button"
-            className="btn-icon-subtle"
-            onClick={() => onDeleteProject(project.id)}
-            disabled={running}
-            aria-label="Elimina progetto corrente"
-            title="Elimina progetto corrente"
-          >
-            <Trash2 size={14} aria-hidden="true" />
-          </button>
+        {isRenaming && project ? (
+          <div className="inline-rename-row">
+            <input
+              ref={renameInputRef}
+              type="text"
+              className="rename-input"
+              value={renameDraft}
+              onChange={(e) => setRenameDraft(e.target.value)}
+              aria-label="Nuovo titolo progetto"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  if (!e.nativeEvent.isComposing) void commitRename();
+                } else if (e.key === 'Escape') {
+                  setIsRenaming(false);
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="btn-icon-subtle btn-confirm-ok"
+              onClick={() => void commitRename()}
+              aria-label="Salva nuovo nome"
+            >
+              <Check size={14} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="btn-icon-subtle"
+              onClick={() => setIsRenaming(false)}
+              aria-label="Annulla rinomina"
+            >
+              <X size={14} aria-hidden="true" />
+            </button>
+          </div>
+        ) : confirmingDelete && project ? (
+          <div className="inline-delete-confirm" role="alertdialog" aria-label="Conferma eliminazione">
+            <span>Eliminare &ldquo;{project.title.slice(0, 24)}&rdquo;?</span>
+            <div className="inline-delete-btns">
+              <button
+                type="button"
+                className="btn-danger btn-sm"
+                onClick={() => {
+                  setConfirmingDelete(false);
+                  onDeleteProject(project.id);
+                }}
+              >
+                Elimina
+              </button>
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                onClick={() => setConfirmingDelete(false)}
+              >
+                Annulla
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            <label htmlFor={projectSelectId} className="visually-hidden">
+              Seleziona progetto salvato
+            </label>
+            <select
+              id={projectSelectId}
+              className="project-select"
+              value={project?.id || ''}
+              onChange={(e) => {
+                if (e.target.value) handleSwitchProject(e.target.value);
+              }}
+            >
+              <option value="">
+                {hydrating
+                  ? 'Ripristino sessione...'
+                  : project
+                  ? project.title
+                  : 'Nuovo progetto CAD...'}
+              </option>
+              {projectList.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.title} (v{p.currentVersion} · {p.partCount}{' '}
+                  {p.partCount === 1 ? 'parte' : 'parti'})
+                </option>
+              ))}
+            </select>
+
+            {project && (
+              <button
+                type="button"
+                className="btn-icon-subtle"
+                onClick={startRenaming}
+                disabled={running}
+                aria-label="Rinomina progetto"
+                title="Rinomina progetto"
+              >
+                <Pencil size={13} aria-hidden="true" />
+              </button>
+            )}
+
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              onClick={handleStartNewProject}
+              disabled={running}
+              title="Inizia un nuovo progetto CAD"
+            >
+              <Plus size={14} aria-hidden="true" />
+              <span>Nuovo</span>
+            </button>
+
+            {project && (
+              <button
+                type="button"
+                className="btn-icon-subtle"
+                onClick={() => setConfirmingDelete(true)}
+                disabled={running}
+                aria-label="Elimina progetto corrente"
+                title="Elimina progetto corrente"
+              >
+                <Trash2 size={14} aria-hidden="true" />
+              </button>
+            )}
+          </>
         )}
       </div>
 
@@ -451,146 +757,207 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
       <div className="chat-feed-wrapper">
         <div
           ref={feedRef}
-          className="chat-feed"
+          className="chat-feed scroller-thin"
           role="log"
           aria-live="polite"
           onScroll={handleFeedScroll}
         >
-          {messages.length === 0 && !running && (
-            <div className="chat-empty-state">
-              <Bot size={26} className="empty-bot-icon" aria-hidden="true" />
-              <h2>Agente CAD B-Rep (build123d)</h2>
-              <p>
-                Descrivi il pezzo o l’assieme in millimetri (puoi anche incollare disegni/screenshot con{' '}
-                <code>Cmd+V</code>). L’agente modella in <strong>OpenCASCADE (.STL + .STEP)</strong>, verifica le
-                quote sulle 4 viste e organizza automaticamente i piatti.
-              </p>
-              <div className="example-prompts">
-                <span className="example-label">Esempi pronti:</span>
-                {EXAMPLE_PROMPTS.map((ex, i) => (
-                  <button
-                    key={i}
-                    type="button"
-                    className="example-chip"
-                    onClick={() => handleSelectExample(ex)}
-                  >
-                    {ex}
-                  </button>
-                ))}
-              </div>
+          {hydrating ? (
+            <div className="chat-hydrating-card" role="status">
+              <Loader2 size={18} className="spin" aria-hidden="true" />
+              <span>Ripristino conversazione e modello 3D...</span>
             </div>
-          )}
-
-          {messages.map((turn) => (
-            <div key={turn.id} className={`msg-card msg-${turn.role}`}>
-              <div className="msg-header">
-                {turn.role === 'user' ? (
-                  <User size={13} aria-hidden="true" />
-                ) : (
-                  <Bot size={13} aria-hidden="true" />
-                )}
-                <span>{turn.role === 'user' ? 'Tu' : 'Agente CAD'}</span>
-                {turn.version && <span className="version-pill">v{turn.version}</span>}
-                {turn.role === 'user' && (
-                  <div className="msg-quick-actions">
+          ) : (
+            messages.length === 0 &&
+            !running && (
+              <div className="chat-empty-state">
+                <Bot size={26} className="empty-bot-icon" aria-hidden="true" />
+                <h2>Agente CAD B-Rep (build123d)</h2>
+                <p>
+                  Descrivi il pezzo o l’assieme in millimetri (puoi anche incollare disegni/screenshot con{' '}
+                  <code>Cmd+V</code>). L’agente modella in <strong>OpenCASCADE (.STL + .STEP)</strong>, verifica le
+                  quote sulle 4 viste e organizza automaticamente i piatti.
+                </p>
+                <div className="example-prompts">
+                  <span className="example-label">Esempi pronti:</span>
+                  {EXAMPLE_PROMPTS.map((ex, i) => (
                     <button
+                      key={i}
                       type="button"
-                      className="msg-micro-btn"
-                      title="Riporta questo prompt nella chatbox per modificarlo"
-                      onClick={() => {
-                        if (input.trim().length >= 3 && input.trim() !== turn.text.trim()) {
-                          stashCurrentUnsentAsDraft(input);
-                        }
-                        setInput(turn.text);
-                        setHistoryCursor(-1);
-                        textareaRef.current?.focus();
-                      }}
+                      className="example-chip"
+                      onClick={() => handleSelectExample(ex)}
                     >
-                      <RotateCcw size={11} aria-hidden="true" />
+                      {ex}
                     </button>
-                    <button
-                      type="button"
-                      className="msg-micro-btn"
-                      title="Copia testo"
-                      onClick={() => {
-                        navigator.clipboard?.writeText(turn.text).catch(() => {});
-                        setCopiedId(turn.id);
-                        setTimeout(() => setCopiedId((cur) => (cur === turn.id ? null : cur)), 1200);
-                      }}
-                    >
-                      <Copy size={11} aria-hidden="true" />
-                      {copiedId === turn.id && <span className="copied-tag">Copiato</span>}
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              {turn.imageNames && turn.imageNames.length > 0 && (
-                <div className="msg-attachments">
-                  {turn.imageNames.map((name, idx) => (
-                    <span key={idx} className="att-pill">
-                      {name}
-                    </span>
                   ))}
                 </div>
-              )}
+              </div>
+            )
+          )}
 
-              {/* Compact Antigravity-style Stepper summary inside assistant turns */}
-              {turn.role === 'assistant' && turn.toolTrace && turn.toolTrace.length > 0 && (
-                <AgentStepper
-                  mode="completed"
-                  completedTrace={turn.toolTrace}
-                  hasClarification={Boolean(turn.clarification)}
-                  onOpenRenderLightbox={onOpenRenderLightbox}
-                />
-              )}
+          {!hydrating &&
+            messages.map((turn) => {
+              const isViewedVersion =
+                typeof turn.version === 'number' && viewedVersion === turn.version;
+              return (
+                <div key={turn.id} className={`msg-card msg-${turn.role}`}>
+                  <div className="msg-header">
+                    {turn.role === 'user' ? (
+                      <User size={13} aria-hidden="true" />
+                    ) : (
+                      <Bot size={13} aria-hidden="true" />
+                    )}
+                    <span>{turn.role === 'user' ? 'Tu' : 'Agente CAD'}</span>
+                    {turn.timestamp > 0 && (
+                      <time className="msg-time">{formatTimeHHMM(turn.timestamp)}</time>
+                    )}
 
-              {/* Clarification interactive card */}
-              {turn.clarification ? (
-                <div className="clarification-box">
-                  <div className="clarif-title">
-                    <HelpCircle size={15} aria-hidden="true" />
-                    <strong>Chiarimento richiesto prima di modellare</strong>
+                    {turn.version && (
+                      <button
+                        type="button"
+                        className={`version-pill version-pill-btn ${
+                          isViewedVersion ? 'is-active' : ''
+                        }`}
+                        onClick={() => onSelectVersion(turn.version!)}
+                        title={`Visualizza versione v${turn.version} nel Viewport 3D`}
+                      >
+                        v{turn.version}
+                      </button>
+                    )}
+
+                    {turn.role === 'user' && (
+                      <div className="msg-quick-actions">
+                        <button
+                          type="button"
+                          className="msg-micro-btn"
+                          title="Riporta questo prompt nella chatbox per modificarlo"
+                          onClick={() => {
+                            if (input.trim().length >= 3 && input.trim() !== turn.text.trim()) {
+                              stashCurrentUnsentAsDraft(input);
+                            }
+                            setInput(turn.text);
+                            setHistoryCursor(-1);
+                            textareaRef.current?.focus();
+                          }}
+                        >
+                          <RotateCcw size={11} aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          className="msg-micro-btn"
+                          title="Copia testo"
+                          onClick={() => {
+                            navigator.clipboard?.writeText(turn.text).catch(() => {});
+                            setCopiedId(turn.id);
+                            setTimeout(
+                              () => setCopiedId((cur) => (cur === turn.id ? null : cur)),
+                              1200
+                            );
+                          }}
+                        >
+                          <Copy size={11} aria-hidden="true" />
+                          {copiedId === turn.id && <span className="copied-tag">Copiato</span>}
+                        </button>
+                      </div>
+                    )}
                   </div>
-                  {turn.clarification.reason && (
-                    <p className="clarif-reason">{turn.clarification.reason}</p>
-                  )}
-                  <p className="clarif-question">{turn.clarification.question}</p>
-                  {turn.clarification.options && turn.clarification.options.length > 0 && (
-                    <div className="clarif-options">
-                      {turn.clarification.options.map((opt, idx) => (
+
+                  {/* Persistent Reference Image Thumbnails (or fallback filename pills) */}
+                  {turn.imageUrls && turn.imageUrls.length > 0 ? (
+                    <div className="msg-ref-thumbs">
+                      {turn.imageUrls.map((url, idx) => (
                         <button
                           key={idx}
                           type="button"
-                          className="btn-secondary btn-sm clarif-opt-btn"
-                          disabled={running}
-                          onClick={() => submitCurrent(opt)}
+                          className="msg-ref-thumb-btn"
+                          onClick={() => onOpenRenderLightbox(url)}
+                          title={turn.imageNames?.[idx] || 'Apri immagine di riferimento'}
                         >
-                          {opt}
+                          <img
+                            src={url}
+                            alt={turn.imageNames?.[idx] || `Allegato ${idx + 1}`}
+                            loading="lazy"
+                          />
                         </button>
                       ))}
                     </div>
+                  ) : (
+                    turn.imageNames &&
+                    turn.imageNames.length > 0 && (
+                      <div className="msg-attachments">
+                        {turn.imageNames.map((name, idx) => (
+                          <span key={idx} className="att-pill">
+                            {name}
+                          </span>
+                        ))}
+                      </div>
+                    )
+                  )}
+
+                  {/* Compact Antigravity-style Stepper summary inside assistant turns */}
+                  {turn.role === 'assistant' &&
+                    turn.toolTrace &&
+                    turn.toolTrace.length > 0 && (
+                      <AgentStepper
+                        mode="completed"
+                        completedTrace={turn.toolTrace}
+                        hasClarification={Boolean(turn.clarification)}
+                        onOpenRenderLightbox={onOpenRenderLightbox}
+                      />
+                    )}
+
+                  {/* Clarification interactive card */}
+                  {turn.clarification ? (
+                    <div className="clarification-box">
+                      <div className="clarif-title">
+                        <HelpCircle size={15} aria-hidden="true" />
+                        <strong>Chiarimento richiesto prima di modellare</strong>
+                      </div>
+                      {turn.clarification.reason && (
+                        <p className="clarif-reason">{turn.clarification.reason}</p>
+                      )}
+                      <p className="clarif-question">{turn.clarification.question}</p>
+                      {turn.clarification.options &&
+                        turn.clarification.options.length > 0 && (
+                          <div className="clarif-options">
+                            {turn.clarification.options.map((opt, idx) => (
+                              <button
+                                key={idx}
+                                type="button"
+                                className="btn-secondary btn-sm clarif-opt-btn"
+                                disabled={running}
+                                onClick={() => submitCurrent(opt)}
+                              >
+                                {opt}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                    </div>
+                  ) : turn.role === 'assistant' ? (
+                    <FormattedMessageText text={turn.text} />
+                  ) : (
+                    <p className="msg-body">{turn.text}</p>
+                  )}
+
+                  {turn.renderUrl && (
+                    <button
+                      type="button"
+                      className="msg-render-preview"
+                      onClick={() => onOpenRenderLightbox(turn.renderUrl!)}
+                      title="Ingrandisci la scheda di ispezione a 4 viste"
+                    >
+                      <img
+                        src={turn.renderUrl}
+                        alt="Scheda di ispezione 4 viste del modello"
+                        loading="lazy"
+                      />
+                      <span>Apri scheda 4 viste (Iso · Pianta · Sezione XZ · Laterale)</span>
+                    </button>
                   )}
                 </div>
-              ) : turn.role === 'assistant' ? (
-                <FormattedMessageText text={turn.text} />
-              ) : (
-                <p className="msg-body">{turn.text}</p>
-              )}
-
-              {turn.renderUrl && (
-                <button
-                  type="button"
-                  className="msg-render-preview"
-                  onClick={() => onOpenRenderLightbox(turn.renderUrl!)}
-                  title="Ingrandisci la scheda di ispezione a 4 viste"
-                >
-                  <img src={turn.renderUrl} alt="Scheda di ispezione 4 viste del modello" />
-                  <span>Apri scheda 4 viste (Iso · Pianta · Sezione XZ · Laterale)</span>
-                </button>
-              )}
-            </div>
-          ))}
+              );
+            })}
 
           {/* Live Antigravity-Style Stepper during active run */}
           {running && (
@@ -649,7 +1016,27 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
         }}
       >
         <div className="composer-card">
-          {/* Active history recall indicator bar */}
+          {viewedVersion !== null &&
+            latestVersionNumber !== null &&
+            viewedVersion !== latestVersionNumber && (
+              <div className="branch-version-banner" role="status">
+                <GitBranch size={13} aria-hidden="true" />
+                <span>
+                  Riprendi da <strong>v{viewedVersion}</strong> (creerà{' '}
+                  <strong>v{latestVersionNumber + 1}</strong> da v{viewedVersion})
+                </span>
+                {onReturnToLatestVersion && (
+                  <button
+                    type="button"
+                    className="history-exit-btn"
+                    onClick={onReturnToLatestVersion}
+                  >
+                    Torna a v{latestVersionNumber}
+                  </button>
+                )}
+              </div>
+            )}
+
           {activeHistoryEntry && (
             <div className="history-banner">
               <span
@@ -701,7 +1088,7 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
             ref={textareaRef}
             id={promptInputId}
             name="message"
-            className="composer-textarea-clean"
+            className="composer-textarea-clean scroller-thin"
             rows={2}
             placeholder={
               project && project.currentVersion > 0
@@ -794,7 +1181,11 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
                 ↑↓ bozze · ↵ invia
               </span>
               {running ? (
-                <button type="button" className="btn-danger btn-sm composer-submit-btn" onClick={onAbortRun}>
+                <button
+                  type="button"
+                  className="btn-danger btn-sm composer-submit-btn"
+                  onClick={onAbortRun}
+                >
                   <Square size={12} aria-hidden="true" />
                   <span>Ferma</span>
                 </button>

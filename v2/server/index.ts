@@ -159,6 +159,9 @@ app.post('/api/agent/run', upload.array('photos', 4), async (req, res) => {
   const bedX = Math.max(80, Math.min(1000, Number(req.body?.bedX) || 256));
   const bedY = Math.max(80, Math.min(1000, Number(req.body?.bedY) || 256));
   const maxSteps = Math.max(4, Math.min(10, Number(req.body?.maxSteps) || 8));
+  const rawBaseVer = req.body?.baseVersion ? Number(req.body.baseVersion) : undefined;
+  const baseVersion =
+    rawBaseVer && Number.isInteger(rawBaseVer) && rawBaseVer > 0 ? rawBaseVer : undefined;
 
   const multerFiles = (req.files as Express.Multer.File[]) || [];
   const uploadedImages = multerFiles.map((f) => ({
@@ -209,6 +212,7 @@ app.post('/api/agent/run', upload.array('photos', 4), async (req, res) => {
       userMessage: message || 'Analizza le immagini allegate e modella il pezzo CAD in scala reale.',
       newImages: uploadedImages,
       newImageUrls: savedImageUrls,
+      baseVersion,
       apiKeyOverride: geminiKeyOverride,
       maxSteps,
       signal: abortCtrl.signal,
@@ -235,12 +239,17 @@ app.post('/api/projects/:id/recompile', async (req, res) => {
       return;
     }
     const code = String(req.body?.code || '').trim();
+    const rawBaseVer = req.body?.baseVersion ? Number(req.body.baseVersion) : undefined;
     if (!code) {
       res.status(400).json({ error: 'Codice build123d mancante.' });
       return;
     }
 
-    const nextVersion = project.currentVersion + 1;
+    const highestExisting = project.versions.reduce(
+      (mx, v) => Math.max(mx, v.version),
+      project.currentVersion
+    );
+    const nextVersion = highestExisting + 1;
     const ctx: AgentRunContext = {
       projectId: project.id,
       version: nextVersion,
@@ -264,6 +273,11 @@ app.post('/api/projects/:id/recompile', async (req, res) => {
     project.currentVersion = nextVersion;
     project.versions.push({
       version: nextVersion,
+      parentVersion:
+        rawBaseVer && Number.isInteger(rawBaseVer) && rawBaseVer > 0
+          ? rawBaseVer
+          : project.versions[project.versions.length - 1]?.version,
+      note: 'Modifica manuale codice Python build123d',
       createdAt: Date.now(),
       code: ctx.latestCode || code,
       parts: ctx.latestParts,

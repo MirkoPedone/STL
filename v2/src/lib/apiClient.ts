@@ -72,12 +72,13 @@ export async function deleteProjectApi(projectId: string): Promise<void> {
 
 export async function recompileProjectCodeApi(
   projectId: string,
-  code: string
+  code: string,
+  baseVersion?: number
 ): Promise<ProjectRecord> {
   const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}/recompile`, {
     method: 'POST',
     headers: buildHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ code }),
+    body: JSON.stringify({ code, baseVersion }),
   });
   const data = await res.json();
   if (!res.ok) {
@@ -93,6 +94,7 @@ export async function streamAgentRunApi(
     files: File[];
     bedX: number;
     bedY: number;
+    baseVersion?: number;
     maxSteps?: number;
   },
   onEvent: (ev: AgentStreamEvent) => void,
@@ -103,6 +105,7 @@ export async function streamAgentRunApi(
   formData.append('message', params.message);
   formData.append('bedX', String(params.bedX));
   formData.append('bedY', String(params.bedY));
+  if (params.baseVersion) formData.append('baseVersion', String(params.baseVersion));
   if (params.maxSteps) formData.append('maxSteps', String(params.maxSteps));
   for (const f of params.files) {
     formData.append('photos', f);
