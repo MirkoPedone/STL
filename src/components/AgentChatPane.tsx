@@ -31,6 +31,7 @@ import {
   type PromptHistoryEntry,
 } from '../lib/promptHistory';
 import { AgentStepper } from './AgentStepper';
+import { BrandLogo } from './BrandLogo';
 
 interface AttachedFile {
   id: string;
@@ -64,9 +65,24 @@ interface AgentChatPaneProps {
 }
 
 const EXAMPLE_PROMPTS = [
-  'Tagliapalle per impasto (dango cutter) Ø 36 mm in 2 parti: Base 300×288×28 mm con 8 scanalature semicircolari R=18 mm (passo 36 mm, creste vive) e sponde laterali 20×40 mm; Coperchio 150×286×28 mm con 8 scanalature speculari R=18 mm e 2 maniglie 140×20×20 mm smussate.',
-  'Staffa a L rinforzata 80×50×50 mm spessore 5 mm con 2 fori passanti M5 svasati sulla base, 1 asola 20×6 mm sulla parete verticale e 2 nervature triangolari laterali.',
-  'Custodia in 2 parti (scatola + coperchio a incastro con gioco 0.35 mm) interna 90×60×28 mm, pareti 3 mm, 4 colonnine con fori per inserti termici M3.',
+  {
+    title: 'Tagliapalle Dango Cutter Ø36',
+    badge: '2 parti · Assieme',
+    prompt:
+      'Tagliapalle per impasto (dango cutter) Ø 36 mm in 2 parti: Base 300×288×28 mm con 8 scanalature semicircolari R=18 mm (passo 36 mm, creste vive) e sponde laterali 20×40 mm; Coperchio 150×286×28 mm con 8 scanalature speculari R=18 mm e 2 maniglie 140×20×20 mm smussate.',
+  },
+  {
+    title: 'Staffa a L rinforzata M5',
+    badge: 'Meccanica · Fori',
+    prompt:
+      'Staffa a L rinforzata 80×50×50 mm spessore 5 mm con 2 fori passanti M5 svasati sulla base, 1 asola 20×6 mm sulla parete verticale e 2 nervature triangolari laterali.',
+  },
+  {
+    title: 'Custodia 2 parti + inserti M3',
+    badge: 'Enclosure · Gioco 0.35 mm',
+    prompt:
+      'Custodia in 2 parti (scatola + coperchio a incastro con gioco 0.35 mm) interna 90×60×28 mm, pareti 3 mm, 4 colonnine con fori per inserti termici M3.',
+  },
 ];
 
 function formatTimeHHMM(ts: number): string {
@@ -771,23 +787,30 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
             messages.length === 0 &&
             !running && (
               <div className="chat-empty-state">
-                <Bot size={26} className="empty-bot-icon" aria-hidden="true" />
-                <h2>Agente CAD B-Rep (build123d)</h2>
-                <p>
-                  Descrivi il pezzo o l’assieme in millimetri (puoi anche incollare disegni/screenshot con{' '}
-                  <code>Cmd+V</code>). L’agente modella in <strong>OpenCASCADE (.STL + .STEP)</strong>, verifica le
-                  quote sulle 4 viste e organizza automaticamente i piatti.
-                </p>
+                <div className="empty-hero">
+                  <BrandLogo size={34} />
+                  <div>
+                    <h2>Cosa vuoi modellare oggi?</h2>
+                    <p>
+                      Descrivi quote in mm o incolla un disegno (<code>Cmd+V</code>). Compilazione B-Rep{' '}
+                      <strong>.STL + .STEP</strong> e piatti automatici.
+                    </p>
+                  </div>
+                </div>
                 <div className="example-prompts">
-                  <span className="example-label">Esempi pronti:</span>
+                  <span className="example-label">Spunti pronti all’uso</span>
                   {EXAMPLE_PROMPTS.map((ex, i) => (
                     <button
                       key={i}
                       type="button"
-                      className="example-chip"
-                      onClick={() => handleSelectExample(ex)}
+                      className="example-card"
+                      onClick={() => handleSelectExample(ex.prompt)}
                     >
-                      {ex}
+                      <div className="example-card-top">
+                        <strong>{ex.title}</strong>
+                        <span className="example-card-badge">{ex.badge}</span>
+                      </div>
+                      <span className="example-card-preview">{ex.prompt}</span>
                     </button>
                   ))}
                 </div>

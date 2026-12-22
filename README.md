@@ -1,42 +1,39 @@
-# STL Workbench — Da Foto a Modello `.STL` per Stampa 3D
+# FormaLab — Studio CAD AI & Multi-Piatto 3D
 
-Webapp locale con doppia pipeline reale (nessun mock e nessun abbonamento a pagamento) per generare modelli 3D pronti per gli slicer (**Bambu Studio**, **OrcaSlicer**, **PrusaSlicer**, **Cura**):
+**FormaLab** è una workstation web di modellazione CAD parametrica guidata da agente AI, basata su **kernel B-Rep industriale (`build123d` / OpenCASCADE)**, verifica metrologica e visiva automatica su 4 viste e gestione **multi-piatto stile Bambu Studio**.
 
-- **1. Foto → 3D Organico (Image-to-3D):** caricamento drag & drop di 1–4 foto, pre-check qualità opzionale con **Gemini API** e ricostruzione mesh tramite **Hugging Face Spaces** pubblici (`tencent/Hunyuan3D-2`, `tencent/Hunyuan3D-2mv`, `trellis-community/TRELLIS`, `microsoft/TRELLIS.2` o qualsiasi Space Gradio personalizzato) con gestione in tempo reale della coda ZeroGPU.
-- **2. Pezzo Tecnico / CAD (Foto + Misure → Solido):** analisi multimodale di 1–3 foto + quote reali in millimetri con **Gemini API**, generazione di geometria solida chiusa (CSG `@jscad/modeling`) eseguita nel browser, mini-chat iterativa per rifinire fori/spessori/smussi e vista ispezionabile/modificabile del codice generato.
-- **Viewer 3D Z-up & Export `.STL` binario:** piatto di stampa millimetrico configurabile, lettura live del bounding box (`X × Y × Z` in mm), riscalatura proporzionale su un asse target, allineamento automatico a `Z = 0`, importazione locale di file `.glb`/`.stl`/`.obj`/`.ply` ed esportazione `.STL` binaria client-side.
+## Funzionalità principali
+- **Agente CAD autonomo (Gemini + Tool Loop)**: genera codice Python `build123d`, compila in OpenCASCADE, ispeziona la stampabilità con `trimesh` (watertight, gusci, appoggio `Z=0`, sbalzi >45°/>60°) e verifica la scheda tecnica a 4 viste prima di consegnare.
+- **Doppio export CAD + Stampa 3D**: `.STL` per ogni singola parte o singolo piatto, `.STEP` B-Rep nativo modificabile in Fusion 360 / SolidWorks / FreeCAD / Onshape, e **`.3MF` multi-piatto** pronto per Bambu Studio.
+- **Gestione automatica Multi-Piatto**: algoritmo 2D MaxRects con rotazione automatica `0°/90°`, duplicazione copie, spostamento tra piatti, e preset stampanti Bambu Lab (`A1 mini`, `A1/P1S/X1C`, `H2D`, `300×300`, `400×400`).
+- **Versioning non distruttivo & Time-Travel**: naviga liberamente tra `v1`, `v2`, `v3`... e riprendi le modifiche da qualsiasi versione passata creando un nuovo ramo `v(N+1)` senza sovrascrivere lo storico.
+- **Persistenza completa al refresh**: mantiene progetto attivo, versione visualizzata, posizione di scroll della chat, cronologia prompt/bozze non inviate (`↑`/`↓`), layout dei pannelli ridimensionabili e disposizione dei piatti.
 
----
+## Avvio rapido
 
-## Avvio rapido in 5 passaggi
+### 1. Ambiente Python CAD (`build123d` / OpenCASCADE)
+```bash
+python3 -m venv .venv
+./.venv/bin/pip install -r requirements.txt
+```
 
-1. **Installa le dipendenze** (richiede Node.js 20+):
-   ```bash
-   npm install
-   ```
+### 2. Configurazione chiave API Gemini
+Copia `.env.example` in `.env` e inserisci la tua `GEMINI_API_KEY`:
+```env
+GEMINI_API_KEY=AIza...
+GEMINI_CAD_MODEL=gemini-3-flash-preview
+```
 
-2. **Ottieni la chiave gratuita Gemini API** (nessuna carta richiesta):
-   Vai su [Google AI Studio — API Keys](https://aistudio.google.com/apikey) e clicca **Create API key**.
+### 3. Avvio server + interfaccia web
+```bash
+npm install
+npm run dev
+```
+- **Web App**: `http://localhost:5173`
+- **Backend CAD API**: `http://localhost:3002`
 
-3. **(Opzionale) Ottieni un token gratuito Hugging Face** per avere priorità e più quota gratuita sulle GPU condivise ZeroGPU:
-   Vai su [Hugging Face — Access Tokens](https://huggingface.co/settings/tokens) e crea un token di tipo **Read** (`hf_...`).
-
-4. **Crea il file `.env`** copiando il template incluso:
-   ```bash
-   cp .env.example .env
-   ```
-   Inserisci `GEMINI_API_KEY=...` (e opzionalmente `HF_TOKEN=hf_...`) dentro `.env`.
-
-5. **Avvia frontend + backend in locale**:
-   ```bash
-   npm run dev
-   ```
-   Apri **`http://localhost:5173`** nel browser (il backend API gira automaticamente su `http://localhost:3001`).
-
-> **Test rapido senza API:** puoi trascinare subito nel Viewer 3D qualsiasi file `.stl` o `.glb` locale (incluso il file di prova `examples/staffa_L_60x35x40mm.stl`) per testare piatto, riscalatura in mm, orientamento ed esportazione `.STL` binaria.
-
----
-
-## STL Workbench v2 (`v2/`) — Agente CAD B-Rep + Multi-Piatto
-
-Nella cartella [`v2/`](v2/README.md) è disponibile la nuova versione agentica basata su **tool loop Gemini**, kernel CAD B-Rep **`build123d` (OpenCASCADE)** con export **`.STL` + `.STEP` + `.3MF` multi-piatto**, ispezione visiva automatica su scheda a 4 viste e gestione automatica dei piatti stile Bambu Studio (`cd v2 && npm run dev` su `http://localhost:5174`).
+## Struttura del progetto
+- `src/` — Frontend React + TypeScript + Three.js (Chat con Stepper live, Viewport 3D multi-piatto, Ispettore versioni/export)
+- `server/` — Backend Express + orchestratore agente Gemini + persistenza progetti (`projects/`)
+- `kernel/` — Strumenti Python locali (`cad_runner.py`, `mesh_inspect.py`, `render_views.py`, `standard_parts.py`)
+- `public/favicon.svg` — Icona vettoriale FormaLab

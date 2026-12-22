@@ -725,6 +725,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
             <Plus size={14} aria-hidden="true" />
             <span>Piatto</span>
           </button>
+          <span className="toolbar-divider" aria-hidden="true" />
           <button
             type="button"
             className={`btn-tool ${wireframe ? 'active' : ''}`}

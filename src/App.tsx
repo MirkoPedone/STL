@@ -1,726 +1,941 @@
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import type * as THREE from 'three';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import {
+  AlertCircle,
   Box,
   CheckCircle2,
-  Compass,
   Eye,
   EyeOff,
   KeyRound,
   Layers,
-  Printer,
-  Sparkles,
-  AlertCircle,
+  MessageSquare,
   X,
 } from 'lucide-react';
-import type { ApiConfigStatus, AppMode, PlateObject } from './types';
-import { fetchApiStatus } from './lib/apiClient';
+import type {
+  LiveToolStep,
+  ProjectListItem,
+  ProjectRecord,
+  ServerStatusV2,
+} from './types';
 import {
-  clearUserApiKeys,
-  loadStoredObjects,
-  loadStoredPrintConfig,
-  loadUserApiKeys,
-  loadViewerPrefs,
-  saveStoredObjects,
-  saveStoredPrintConfig,
-  saveUserApiKeys,
-  saveViewerPrefs,
-  type UserApiKeys,
-} from './lib/storage';
-import { OrganicModePanel } from './components/OrganicModePanel';
-import { CadModePanel, type GeneratedCadPlateItem } from './components/CadModePanel';
-import { Viewer3DPanel } from './components/Viewer3DPanel';
+  deleteProjectApi,
+  fetchProjectApi,
+  fetchStatusV2,
+  listProjectsApi,
+  loadBrowserGeminiKey,
+  recompileProjectCodeApi,
+  saveBrowserGeminiKey,
+  streamAgentRunApi,
+  updateProjectMetaApi,
+} from './lib/apiClient';
 import {
-  PrintPrepPanel,
-  type PrintProjectState,
-  type ViewerVisualMode,
-} from './components/PrintPrepPanel';
-import { evaluateCompatibilityWarnings, getPrinterById } from './lib/bambuLibrary';
-import { analyzeGeometriesForPrinting } from './lib/geometryAnalysis';
-import { computeOptimizedPrintPlan } from './lib/printOptimizer';
-import { downloadBambu3mf } from './lib/bambu3mfExporter';
-import { parse3DBufferToGeometry, rotateGeometryEulerDeg } from './lib/meshUtils';
+  addEmptyPlateToPlan,
+  createInitialMultiPlatePlan,
+  duplicatePartInPlan,
+  moveInstanceToPlate,
+  rearrangeEntirePlan,
+  removeInstanceFromPlan,
+  rotateInstanceInPlan,
+  type MultiPlatePlan,
+  type PlatePartInstance,
+} from './lib/platePacker';
+import {
+  getProjectIdFromUrl,
+  loadGlobalSession,
+  loadPerProjectUiState,
+  loadWorkspaceLayout,
+  removePerProjectUiState,
+  saveGlobalSession,
+  savePerProjectUiState,
+  saveWorkspaceLayout,
+  syncProjectIdToUrl,
+  type WorkspaceLayoutPrefs,
+} from './lib/workspaceState';
+import { AgentChatPane } from './components/AgentChatPane';
+import { BrandLogo } from './components/BrandLogo';
+import { CadViewport3D } from './components/CadViewport3D';
+import { ProjectInspector } from './components/ProjectInspector';
 
-const DEFAULT_PRINT_STATE: PrintProjectState = {
-  printerId: 'a1-mini',
-  nozzleMm: 0.4,
-  nozzleMaterial: 'stainless_steel',
-  buildPlate: 'Textured PEI Plate',
-  amsSystem: 'ams_lite',
-  slots: [
-    { slotIndex: 1, filamentId: 'bambu-pla-basic', colorHex: '#FFFFFF', colorName: 'Jade White' },
-    { slotIndex: 2, filamentId: 'bambu-pla-basic', colorHex: '#1E1E1E', colorName: 'Black' },
-    { slotIndex: 3, filamentId: 'bambu-pla-basic', colorHex: '#00AE42', colorName: 'Bambu Green' },
-    { slotIndex: 4, filamentId: 'bambu-pla-basic', colorHex: '#FF6A13', colorName: 'Orange' },
-  ],
-  objectSlotMap: {},
-  heightBands: [],
-  supportInterfaceSlot: 0,
-  priorities: { strength: 0.34, speed: 0.33, quality: 0.33 },
-  overrides: {},
-  useCaseText: '',
-};
+type MobileTab = 'chat' | 'viewport' | 'inspector';
 
-function dataUrlToUint8Array(dataUrl: string): Uint8Array | null {
-  try {
-    const base64 = dataUrl.split(',')[1];
-    if (!base64) return null;
-    const bin = window.atob(base64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) {
-      bytes[i] = bin.charCodeAt(i);
-    }
-    return bytes;
-  } catch {
-    return null;
+/**
+ * Light-dismiss fallback for browsers without native HTMLDialogElement closedby="any" (e.g. Safari).
+ */
+function handleDialogBackdropFallback(e: React.MouseEvent<HTMLDialogElement>) {
+  if ('closedBy' in HTMLDialogElement.prototype) return;
+  const dialog = e.currentTarget;
+  if (e.target !== dialog) return;
+  const rect = dialog.getBoundingClientRect();
+  const inside =
+    rect.top <= e.clientY &&
+    e.clientY <= rect.top + rect.height &&
+    rect.left <= e.clientX &&
+    e.clientX <= rect.left + rect.width;
+  if (!inside) {
+    dialog.close();
   }
-}
-
-function createObjectId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return `obj-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
 export const App: React.FC = () => {
-  const [mode, setMode] = useState<AppMode>(() => loadViewerPrefs().mode);
-  const [apiStatus, setApiStatus] = useState<ApiConfigStatus | null>(null);
-  const [backendOffline, setBackendOffline] = useState<boolean>(false);
+  const [initialSession] = useState(() => loadGlobalSession());
+  const [layout, setLayout] = useState<WorkspaceLayoutPrefs>(() => loadWorkspaceLayout());
+  const [mobileTab, setMobileTab] = useState<MobileTab>('chat');
 
-  const [initialStore] = useState(() => loadStoredObjects());
-  const [objects, setObjects] = useState<PlateObject[]>(initialStore.objects);
-  const [selectedObjectId, setSelectedObjectId] = useState<string | null>(initialStore.selectedObjectId);
-  const [storageWarning, setStorageWarning] = useState<boolean>(false);
-
-  const [printState, setPrintState] = useState<PrintProjectState>(() => {
-    const saved = loadStoredPrintConfig<PrintProjectState>();
-    if (!saved) return DEFAULT_PRINT_STATE;
-    return {
-      ...DEFAULT_PRINT_STATE,
-      ...saved,
-      slots: Array.isArray(saved.slots) && saved.slots.length > 0 ? saved.slots : DEFAULT_PRINT_STATE.slots,
-      priorities: saved.priorities ?? DEFAULT_PRINT_STATE.priorities,
-      overrides: saved.overrides ?? {},
-      objectSlotMap: saved.objectSlotMap ?? {},
-      heightBands: Array.isArray(saved.heightBands) ? saved.heightBands : [],
-    };
+  const [status, setStatus] = useState<ServerStatusV2 | null>(null);
+  const [offline, setOffline] = useState(false);
+  const [hydrating, setHydrating] = useState<boolean>(() => {
+    const { projectId, isNewFlag } = getProjectIdFromUrl();
+    if (isNewFlag) return false;
+    return Boolean(projectId || (!initialSession.explicitNewDraft && initialSession.activeProjectId));
   });
-  const [viewerVisualMode, setViewerVisualMode] = useState<ViewerVisualMode>('standard');
-  const snapshotGetterRef = useRef<(() => string | null) | null>(null);
 
-  useEffect(() => {
-    saveStoredPrintConfig(printState);
-  }, [printState]);
+  const [projectList, setProjectList] = useState<ProjectListItem[]>([]);
+  const [project, setProject] = useState<ProjectRecord | null>(null);
+  const [viewedVersionNum, setViewedVersionNum] = useState<number | null>(null);
+  const [bedMm, setBedMm] = useState<{ x: number; y: number }>(initialSession.defaultBedMm);
 
-  const [userKeys, setUserKeys] = useState<UserApiKeys>(() => loadUserApiKeys());
-  const [geminiDraft, setGeminiDraft] = useState<string>(userKeys.geminiApiKey);
-  const [hfDraft, setHfDraft] = useState<string>(userKeys.hfToken);
-  const [showSecrets, setShowSecrets] = useState<boolean>(false);
+  const [platePlan, setPlatePlan] = useState<MultiPlatePlan | null>(null);
+  const [activePlateId, setActivePlateId] = useState<number | 'all'>('all');
+  const [selectedInstanceId, setSelectedInstanceId] = useState<string | null>(null);
+  const [initialScrollTop, setInitialScrollTop] = useState<number>(0);
+  const [focusComposerTick, setFocusComposerTick] = useState<number>(0);
+
+  const [running, setRunning] = useState(false);
+  const [liveStatus, setLiveStatus] = useState('');
+  const [liveSteps, setLiveSteps] = useState<LiveToolStep[]>([]);
+  const [liveThought, setLiveThought] = useState('');
+  const [runError, setRunError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  const [recompiling, setRecompiling] = useState(false);
+  const [recompileError, setRecompileError] = useState<string | null>(null);
+
+  const [noticeText, setNoticeText] = useState<string | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+
+  const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const lightboxDialogRef = useRef<HTMLDialogElement | null>(null);
+
+  const [browserKey, setBrowserKey] = useState(() => loadBrowserGeminiKey());
+  const [keyDraft, setKeyDraft] = useState(browserKey);
+  const [showKey, setShowKey] = useState(false);
   const keysDialogRef = useRef<HTMLDialogElement | null>(null);
-  const geminiInputId = useId();
-  const hfInputId = useId();
+  const keyInputId = useId();
 
-  const hasBrowserGemini = Boolean(userKeys.geminiApiKey.trim());
-  const hasBrowserHf = Boolean(userKeys.hfToken.trim().startsWith('hf_'));
-
-  const effectiveApiStatus: ApiConfigStatus | null = apiStatus
-    ? {
-        ...apiStatus,
-        hasGeminiKey: hasBrowserGemini || apiStatus.hasGeminiKey,
-        hasHfToken: hasBrowserHf || apiStatus.hasHfToken,
-      }
-    : hasBrowserGemini || hasBrowserHf
-    ? {
-        hasGeminiKey: hasBrowserGemini,
-        hasHfToken: hasBrowserHf,
-        geminiModel: 'gemini-2.5-flash',
-      }
-    : null;
-
-  const openKeysDialog = () => {
-    setGeminiDraft(userKeys.geminiApiKey);
-    setHfDraft(userKeys.hfToken);
-    setShowSecrets(false);
-    keysDialogRef.current?.showModal();
-  };
-
-  const handleSaveKeys = (e: React.FormEvent) => {
-    e.preventDefault();
-    const next: UserApiKeys = {
-      geminiApiKey: geminiDraft.trim(),
-      hfToken: hfDraft.trim(),
-    };
-    saveUserApiKeys(next);
-    setUserKeys(next);
-    keysDialogRef.current?.close();
-  };
-
-  const handleClearKeys = () => {
-    clearUserApiKeys();
-    setUserKeys({ geminiApiKey: '', hfToken: '' });
-    setGeminiDraft('');
-    setHfDraft('');
-    keysDialogRef.current?.close();
-  };
-
-  useEffect(() => {
-    saveViewerPrefs({ mode });
-  }, [mode]);
-
-  useEffect(() => {
-    const savedAll = saveStoredObjects(objects, selectedObjectId);
-    setStorageWarning(!savedAll && objects.length > 0);
-  }, [objects, selectedObjectId]);
-
-  useEffect(() => {
-    let mounted = true;
-    fetchApiStatus()
-      .then((status) => {
-        if (mounted) {
-          setApiStatus(status);
-          setBackendOffline(false);
-        }
-      })
-      .catch(() => {
-        if (mounted) setBackendOffline(true);
-      });
-    return () => {
-      mounted = false;
-    };
+  const notify = useCallback((msg: string) => {
+    setNoticeText(msg);
+    if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = window.setTimeout(() => {
+      setNoticeText(null);
+    }, 3200);
   }, []);
 
-  const addPlateObject = (
-    nextGeom: THREE.BufferGeometry,
-    nextName?: string,
-    nextSource?: string,
-    showAutoScaled?: boolean
-  ) => {
-    const newObj: PlateObject = {
-      id: createObjectId(),
-      name: nextName || 'modello_3d',
-      sourceLabel: nextSource ?? null,
-      geometry: nextGeom,
-      autoScaledNotice: Boolean(showAutoScaled),
-      createdAt: Date.now(),
-      onPlate: true,
-    };
-    setObjects((prev) => [newObj, ...prev]);
-    setSelectedObjectId(newObj.id);
-  };
+  const latestVersionObj =
+    project && project.versions.length > 0
+      ? project.versions[project.versions.length - 1]
+      : null;
 
-  const handleCadModelsGenerated = (
-    items: GeneratedCadPlateItem[],
-    hidePreviousIds?: string[]
-  ): string[] => {
-    if (items.length === 0) return [];
-    const now = Date.now();
-    const created: PlateObject[] = items.map((item, idx) => ({
-      id: createObjectId(),
-      name: item.name || `pezzo_cad_${idx + 1}`,
-      sourceLabel: item.sourceLabel ?? null,
-      geometry: item.geometry,
-      autoScaledNotice: Boolean(item.autoScaledNotice),
-      createdAt: now + idx,
-      onPlate: true,
-    }));
-    const hideSet = new Set(hidePreviousIds ?? []);
-    setObjects((prev) => [
-      ...created,
-      ...prev.map((obj) => (hideSet.has(obj.id) ? { ...obj, onPlate: false } : obj)),
-    ]);
-    setSelectedObjectId(created[0].id);
-    return created.map((c) => c.id);
-  };
+  const activeVersionObj =
+    project && project.versions.length > 0
+      ? project.versions.find((v) => v.version === viewedVersionNum) ?? latestVersionObj
+      : null;
 
-  const handleUpdateSelectedGeometry = (
-    nextGeom: THREE.BufferGeometry,
-    nextName?: string,
-    nextSource?: string,
-    clearNotice?: boolean
-  ) => {
-    if (!selectedObjectId) {
-      addPlateObject(nextGeom, nextName, nextSource, clearNotice === false);
-      return;
-    }
+  // Dynamic document title
+  useEffect(() => {
+    document.title = project
+      ? `${project.title}${activeVersionObj ? ` (v${activeVersionObj.version})` : ''} · FormaLab`
+      : 'FormaLab — Studio CAD AI & Multi-Piatto 3D';
+  }, [project, activeVersionObj]);
 
-    setObjects((prev) =>
-      prev.map((obj) => {
-        if (obj.id !== selectedObjectId) return obj;
-        if (obj.geometry !== nextGeom) {
-          obj.geometry.dispose();
-        }
-        return {
-          ...obj,
-          geometry: nextGeom,
-          name: nextName ?? obj.name,
-          sourceLabel: nextSource ?? obj.sourceLabel,
-          autoScaledNotice: clearNotice ? false : obj.autoScaledNotice,
-          onPlate: true,
-        };
-      })
-    );
-  };
+  const applyLoadedProject = useCallback((rec: ProjectRecord, replaceUrl = false) => {
+    const savedUi = loadPerProjectUiState(rec.id);
+    const latestVer = rec.versions[rec.versions.length - 1]?.version ?? null;
+    const targetVerNum =
+      savedUi?.version && rec.versions.some((v) => v.version === savedUi.version)
+        ? savedUi.version
+        : latestVer;
+    const targetVerObj =
+      rec.versions.find((v) => v.version === targetVerNum) ??
+      rec.versions[rec.versions.length - 1] ??
+      null;
 
-  const handleSelectObject = (id: string | null) => {
-    if (!id) {
-      setSelectedObjectId(null);
-      return;
-    }
-    setObjects((prev) =>
-      prev.map((obj) => (obj.id === id && !obj.onPlate ? { ...obj, onPlate: true } : obj))
-    );
-    setSelectedObjectId(id);
-  };
+    const effectiveBed = savedUi?.bedMm ?? rec.bedMm ?? { x: 256, y: 256 };
 
-  const handleToggleObjectOnPlate = (id: string) => {
-    let nextSelected: string | null = selectedObjectId;
-    const nextObjects = objects.map((obj) => {
-      if (obj.id !== id) return obj;
-      const nextOnPlate = !obj.onPlate;
-      if (!nextOnPlate && selectedObjectId === id) {
-        const fallback = objects.find((other) => other.id !== id && other.onPlate);
-        nextSelected = fallback ? fallback.id : null;
-      } else if (nextOnPlate) {
-        nextSelected = id;
+    setProject(rec);
+    setViewedVersionNum(targetVerObj?.version ?? null);
+    setBedMm(effectiveBed);
+    setInitialScrollTop(savedUi?.chatScrollTop ?? 0);
+    setSelectedInstanceId(null);
+
+    if (targetVerObj && targetVerObj.parts.length > 0) {
+      // Restore user's custom plate arrangement if it matches the same version & part set
+      const savedPlan = savedUi?.platePlan;
+      const savedPartNames = new Set(
+        savedPlan?.plates.flatMap((p) => p.items.map((i) => i.partName)) ?? []
+      );
+      const canReuseSavedPlan =
+        Boolean(savedPlan) &&
+        savedUi?.version === targetVerObj.version &&
+        targetVerObj.parts.every((p) => savedPartNames.has(p.name));
+
+      if (canReuseSavedPlan && savedPlan) {
+        setPlatePlan(savedPlan);
+        setActivePlateId(savedUi?.activePlateId ?? 'all');
+      } else {
+        setPlatePlan(createInitialMultiPlatePlan(targetVerObj.parts, effectiveBed));
+        setActivePlateId('all');
       }
-      return { ...obj, onPlate: nextOnPlate };
+    } else {
+      setPlatePlan(null);
+      setActivePlateId('all');
+    }
+
+    saveGlobalSession({
+      activeProjectId: rec.id,
+      explicitNewDraft: false,
+      defaultBedMm: effectiveBed,
     });
-    setObjects(nextObjects);
-    setSelectedObjectId(nextSelected);
-  };
+    syncProjectIdToUrl(rec.id, replaceUrl);
+  }, []);
 
-  const handleDeleteObject = (id: string) => {
-    const target = objects.find((obj) => obj.id === id);
-    if (target) {
-      target.geometry.dispose();
-    }
-    const remaining = objects.filter((obj) => obj.id !== id);
-    setObjects(remaining);
-    if (selectedObjectId === id) {
-      const nextOnPlate = remaining.find((obj) => obj.onPlate);
-      setSelectedObjectId(nextOnPlate ? nextOnPlate.id : null);
-    }
-  };
+  const refreshProjects = useCallback(async () => {
+    const list = await listProjectsApi();
+    setProjectList(list);
+    return list;
+  }, []);
 
-  const handleClearHistory = () => {
-    for (const obj of objects) {
-      obj.geometry.dispose();
-    }
-    setObjects([]);
-    setSelectedObjectId(null);
-  };
+  // Initial load: restore exact project, version, chat scroll, and plate arrangement on refresh!
+  useEffect(() => {
+    let cancelled = false;
 
-  // Print Preparation Derived Analysis, Plan & Guardrails
-  const onPlateObjects = useMemo(() => objects.filter((o) => o.onPlate), [objects]);
-  const selectedObject = useMemo(
-    () => objects.find((o) => o.id === selectedObjectId) ?? onPlateObjects[0] ?? null,
-    [objects, selectedObjectId, onPlateObjects]
-  );
+    const boot = async () => {
+      try {
+        const s = await fetchStatusV2();
+        if (!cancelled) {
+          setStatus(s);
+          setOffline(false);
+        }
+      } catch {
+        if (!cancelled) setOffline(true);
+      }
 
-  const geometryAnalysis = useMemo(
-    () => analyzeGeometriesForPrinting(onPlateObjects.map((o) => o.geometry)),
-    [onPlateObjects]
-  );
+      try {
+        const list = await refreshProjects();
+        if (cancelled) return;
 
-  const usedSlotIndices = useMemo(() => {
-    const used = new Set<number>();
-    for (const obj of onPlateObjects) {
-      used.add(printState.objectSlotMap[obj.id] ?? 1);
-    }
-    for (const band of printState.heightBands) {
-      used.add(band.slotIndex);
-    }
-    if (used.size === 0) used.add(1);
-    return Array.from(used);
-  }, [onPlateObjects, printState.objectSlotMap, printState.heightBands]);
+        const { projectId: urlPrjId, isNewFlag } = getProjectIdFromUrl();
+        if (isNewFlag) {
+          setHydrating(false);
+          return;
+        }
 
-  const activePrinter = useMemo(() => getPrinterById(printState.printerId), [printState.printerId]);
+        const session = loadGlobalSession();
+        let targetId: string | null = urlPrjId;
+        if (!targetId && !session.explicitNewDraft) {
+          targetId = session.activeProjectId || (list[0]?.id ?? null);
+        }
 
-  const printPlan = useMemo(() => {
-    const primarySlot = printState.slots[0];
-    return computeOptimizedPrintPlan({
-      printerId: printState.printerId,
-      nozzleMm: printState.nozzleMm,
-      primaryFilamentId: primarySlot?.filamentId ?? 'bambu-pla-basic',
-      slots: printState.slots,
-      activeColorCount: usedSlotIndices.length,
-      heightBandCount: printState.heightBands.length > 0 ? printState.heightBands.length + 1 : 0,
-      supportInterfaceSlot: printState.supportInterfaceSlot,
-      priorities: printState.priorities,
-      analysis: geometryAnalysis,
-      overrides: printState.overrides,
-    });
-  }, [printState, usedSlotIndices.length, geometryAnalysis]);
-
-  const compatibilityWarnings = useMemo(
-    () =>
-      evaluateCompatibilityWarnings({
-        printer: activePrinter,
-        nozzleMm: printState.nozzleMm,
-        nozzleMaterial: printState.nozzleMaterial,
-        buildPlate: printState.buildPlate,
-        amsSystem: printState.amsSystem,
-        activeSlots: printState.slots,
-        usedSlotIndices,
-        supportInterfaceSlot: printState.supportInterfaceSlot,
-        plateBoundsMm: geometryAnalysis
-          ? {
-              x: geometryAnalysis.widthMm,
-              y: geometryAnalysis.depthMm,
-              z: geometryAnalysis.heightMm,
+        if (targetId) {
+          try {
+            const rec = await fetchProjectApi(targetId);
+            if (!cancelled) {
+              applyLoadedProject(rec, true);
             }
-          : null,
-      }),
-    [activePrinter, printState, usedSlotIndices, geometryAnalysis]
-  );
-
-  const handleRegisterSnapshotGetter = useCallback((getter: () => string | null) => {
-    snapshotGetterRef.current = getter;
-  }, []);
-
-  const handleCaptureSnapshot = useCallback((): string | null => {
-    return snapshotGetterRef.current ? snapshotGetterRef.current() : null;
-  }, []);
-
-  const handleApplyOptimalOrientation = (rotXDeg: number, rotYDeg: number) => {
-    const target = selectedObject;
-    if (!target) return;
-    const cloned = target.geometry.clone();
-    rotateGeometryEulerDeg(cloned, rotXDeg, rotYDeg, 0);
-    setObjects((prev) =>
-      prev.map((obj) => {
-        if (obj.id !== target.id) return obj;
-        obj.geometry.dispose();
-        return { ...obj, geometry: cloned };
-      })
-    );
-  };
-
-  const handleImport3DFiles = async (files: File[]) => {
-    const errors: string[] = [];
-    for (const file of files) {
-      const lower = file.name.toLowerCase();
-      let format: 'glb' | 'gltf' | 'stl' | 'obj' | 'ply' | '3mf' | null = null;
-      if (lower.endsWith('.stl')) format = 'stl';
-      else if (lower.endsWith('.3mf')) format = '3mf';
-      else if (lower.endsWith('.glb')) format = 'glb';
-      else if (lower.endsWith('.gltf')) format = 'gltf';
-      else if (lower.endsWith('.obj')) format = 'obj';
-      else if (lower.endsWith('.ply')) format = 'ply';
-
-      if (!format) {
-        errors.push(`"${file.name}": formato non supportato (usa .stl, .3mf, .glb, .obj o .ply).`);
-        continue;
+          } catch {
+            // Stale project ID -> fall back to most recent available project if not explicit new
+            if (!session.explicitNewDraft && list[0] && list[0].id !== targetId) {
+              const fallback = await fetchProjectApi(list[0].id);
+              if (!cancelled) applyLoadedProject(fallback, true);
+            } else {
+              saveGlobalSession({ activeProjectId: null });
+              syncProjectIdToUrl(null, true);
+            }
+          }
+        }
+      } finally {
+        if (!cancelled) setHydrating(false);
       }
+    };
 
-      const arrayBuf = await file.arrayBuffer();
-      const { geometry: loadedGeom, autoScaledFromNormalized } = await parse3DBufferToGeometry(
-        arrayBuf,
-        format,
-        format === 'glb' || format === 'gltf' || format === 'obj'
-          ? { autoScaleTinyModelsToMm: 80 }
-          : undefined
-      );
-      addPlateObject(
-        loadedGeom,
-        file.name.replace(/\.(3mf|stl|glb|gltf|obj|ply)$/i, ''),
-        `File locale (${file.name})`,
-        autoScaledFromNormalized
-      );
+    void boot();
+    return () => {
+      cancelled = true;
+    };
+  }, [applyLoadedProject, refreshProjects]);
+
+  // Auto-reconnect polling when backend is temporarily offline
+  useEffect(() => {
+    if (!offline) return;
+    const id = window.setInterval(() => {
+      fetchStatusV2()
+        .then((s) => {
+          setStatus(s);
+          setOffline(false);
+          void refreshProjects();
+        })
+        .catch(() => {});
+    }, 4000);
+    return () => window.clearInterval(id);
+  }, [offline, refreshProjects]);
+
+  // Browser Back / Forward navigation support (?project=...)
+  useEffect(() => {
+    const onPopState = () => {
+      const { projectId, isNewFlag } = getProjectIdFromUrl();
+      if (isNewFlag || !projectId) {
+        setProject(null);
+        setPlatePlan(null);
+        setViewedVersionNum(null);
+        saveGlobalSession({ activeProjectId: null, explicitNewDraft: true });
+        return;
+      }
+      fetchProjectApi(projectId)
+        .then((rec) => applyLoadedProject(rec, true))
+        .catch(() => {});
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [applyLoadedProject]);
+
+  // Persist per-project UI state (viewedVersion, bedMm, platePlan, activePlateId)
+  useEffect(() => {
+    if (!project || !activeVersionObj) return;
+    savePerProjectUiState(project.id, {
+      version: activeVersionObj.version,
+      bedMm,
+      activePlateId,
+      platePlan,
+    });
+  }, [project, activeVersionObj, bedMm, activePlateId, platePlan]);
+
+  // Switch viewed version (Time-Travel!)
+  const handleSelectVersion = (verNum: number) => {
+    if (!project) return;
+    const target = project.versions.find((v) => v.version === verNum);
+    if (!target) return;
+    setViewedVersionNum(target.version);
+    setSelectedInstanceId(null);
+    if (target.parts.length > 0) {
+      setPlatePlan(createInitialMultiPlatePlan(target.parts, bedMm));
+      setActivePlateId('all');
+    } else {
+      setPlatePlan(null);
     }
+    notify(`Visualizzazione versione v${target.version}`);
+  };
 
-    if (errors.length > 0) {
-      throw new Error(errors.join(' '));
+  const handleResumeFromVersion = (verNum: number) => {
+    handleSelectVersion(verNum);
+    setMobileTab('chat');
+    setFocusComposerTick((t) => t + 1);
+    notify(`Pronto a modificare partendo da v${verNum}`);
+  };
+
+  const handleChangeBed = (nextBed: { x: number; y: number }) => {
+    setBedMm(nextBed);
+    saveGlobalSession({ defaultBedMm: nextBed });
+    setPlatePlan((prev) => (prev ? rearrangeEntirePlan(prev, nextBed) : null));
+    setActivePlateId('all');
+    if (project) {
+      updateProjectMetaApi(project.id, { bedMm: nextBed }).catch(() => {});
     }
   };
 
-  const handleExport3mf = (fileName: string): { byteLength: number; fileName: string } | null => {
-    if (onPlateObjects.length === 0) return null;
-    const snapUrl = handleCaptureSnapshot();
-    const thumbnailPngBytes = snapUrl ? dataUrlToUint8Array(snapUrl) : null;
+  const handleAutoArrange = () => {
+    setPlatePlan((prev) => (prev ? rearrangeEntirePlan(prev) : null));
+    setActivePlateId('all');
+    notify('Piatti riorganizzati automaticamente');
+  };
 
-    return downloadBambu3mf({
-      fileName: fileName || selectedObject?.name || 'progetto_bambu',
-      printerId: printState.printerId,
-      nozzleMm: printState.nozzleMm,
-      buildPlate: printState.buildPlate,
-      slots: printState.slots,
-      settings: printPlan.effectiveSettings,
-      objects: onPlateObjects.map((obj) => ({
-        id: obj.id,
-        name: obj.name,
-        geometry: obj.geometry,
-        extruderSlot: Math.min(printState.slots.length, Math.max(1, printState.objectSlotMap[obj.id] ?? 1)),
-      })),
-      heightBands: printState.heightBands,
-      thumbnailPngBytes,
+  const handleAddEmptyPlate = () => {
+    setPlatePlan((prev) => {
+      if (!prev) return null;
+      const next = addEmptyPlateToPlan(prev);
+      setActivePlateId(next.plates[next.plates.length - 1].plateId);
+      return next;
     });
   };
+
+  const handleRotateInstance = (instanceId: string) => {
+    setPlatePlan((prev) => (prev ? rotateInstanceInPlan(prev, instanceId) : null));
+  };
+
+  const handleDuplicatePart = (instance: PlatePartInstance) => {
+    setPlatePlan((prev) => (prev ? duplicatePartInPlan(prev, instance.partMeta) : null));
+    setActivePlateId('all');
+    notify(`Aggiunta copia di ${instance.partName}`);
+  };
+
+  const handleMoveInstanceToPlate = (instanceId: string, targetPlateId: number) => {
+    setPlatePlan((prev) => {
+      if (!prev) return null;
+      const next = moveInstanceToPlate(prev, instanceId, targetPlateId);
+      const destPlate = next.plates.find((pl) =>
+        pl.items.some((i) => i.instanceId === instanceId)
+      );
+      if (destPlate) setActivePlateId(destPlate.plateId);
+      return next;
+    });
+  };
+
+  const handleRemoveInstance = (instanceId: string) => {
+    setPlatePlan((prev) => (prev ? removeInstanceFromPlan(prev, instanceId) : null));
+    if (selectedInstanceId === instanceId) setSelectedInstanceId(null);
+  };
+
+  const openLightbox = (url: string) => {
+    setLightboxUrl(url);
+    requestAnimationFrame(() => {
+      lightboxDialogRef.current?.showModal();
+    });
+  };
+
+  const handleSelectProject = async (id: string) => {
+    try {
+      const rec = await fetchProjectApi(id);
+      applyLoadedProject(rec, false);
+      setRunError(null);
+    } catch (err) {
+      setRunError(err instanceof Error ? err.message : 'Errore caricamento progetto.');
+    }
+  };
+
+  const handleRenameProject = async (projectId: string, newTitle: string) => {
+    try {
+      const updated = await updateProjectMetaApi(projectId, { title: newTitle });
+      setProject(updated);
+      await refreshProjects();
+      notify('Progetto rinominato');
+    } catch (err) {
+      setRunError(err instanceof Error ? err.message : 'Errore rinomina progetto.');
+    }
+  };
+
+  const handleNewProject = () => {
+    setProject(null);
+    setViewedVersionNum(null);
+    setPlatePlan(null);
+    setActivePlateId('all');
+    setSelectedInstanceId(null);
+    setInitialScrollTop(0);
+    setRunError(null);
+    setLiveSteps([]);
+    setLiveThought('');
+    saveGlobalSession({ activeProjectId: null, explicitNewDraft: true });
+    syncProjectIdToUrl(null, false);
+    setFocusComposerTick((t) => t + 1);
+  };
+
+  const handleDeleteProject = async (id: string) => {
+    await deleteProjectApi(id);
+    removePerProjectUiState(id);
+    const list = await refreshProjects();
+    if (project?.id === id) {
+      if (list.length > 0) {
+        const nextRec = await fetchProjectApi(list[0].id);
+        applyLoadedProject(nextRec, true);
+      } else {
+        handleNewProject();
+      }
+    }
+    notify('Progetto eliminato');
+  };
+
+  const handleScrollPositionChange = useCallback(
+    (scrollTop: number) => {
+      if (!project) return;
+      savePerProjectUiState(project.id, { chatScrollTop: scrollTop });
+    },
+    [project]
+  );
+
+  const handleSendMessage = async (message: string, files: File[]) => {
+    if (running) return;
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    setRunning(true);
+    setRunError(null);
+    setLiveStatus('Connessione all’agente CAD...');
+    setLiveSteps([]);
+    setLiveThought('');
+
+    const baseVerToUse = activeVersionObj?.version;
+
+    try {
+      const updatedProject = await streamAgentRunApi(
+        {
+          projectId: project?.id,
+          message,
+          files,
+          bedX: bedMm.x,
+          bedY: bedMm.y,
+          baseVersion: baseVerToUse,
+        },
+        (ev) => {
+          if (ev.type === 'status' && ev.message) {
+            setLiveStatus(ev.message);
+          } else if (ev.type === 'thought' && ev.message) {
+            setLiveThought(ev.message);
+          } else if (ev.type === 'tool_start' && ev.tool) {
+            const newStep: LiveToolStep = {
+              id: `ls_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+              step: ev.step || 1,
+              tool: ev.tool,
+              status: 'running',
+              message: ev.message || `Esecuzione ${ev.tool}...`,
+            };
+            setLiveSteps((prev) => [...prev, newStep]);
+          } else if (ev.type === 'tool_result' && ev.tool) {
+            setLiveSteps((prev) => {
+              const copy = [...prev];
+              for (let i = copy.length - 1; i >= 0; i--) {
+                if (copy[i].tool === ev.tool && copy[i].status === 'running') {
+                  copy[i] = {
+                    ...copy[i],
+                    status: ev.ok ? 'ok' : 'error',
+                    message: ev.summary || copy[i].message,
+                    durationMs: ev.durationMs,
+                    renderUrl: ev.renderUrl,
+                  };
+                  return copy;
+                }
+              }
+              return [
+                ...copy,
+                {
+                  id: `ls_${Date.now()}`,
+                  step: ev.step || 1,
+                  tool: ev.tool!,
+                  status: ev.ok ? 'ok' : 'error',
+                  message: ev.summary || ev.tool!,
+                  durationMs: ev.durationMs,
+                  renderUrl: ev.renderUrl,
+                },
+              ];
+            });
+          } else if ((ev.type === 'done' || ev.type === 'clarification') && ev.project) {
+            const nextPrj = ev.project;
+            const newest = nextPrj.versions[nextPrj.versions.length - 1] ?? null;
+            setProject(nextPrj);
+            setViewedVersionNum(newest?.version ?? null);
+            if (newest && newest.parts.length > 0) {
+              setPlatePlan(createInitialMultiPlatePlan(newest.parts, bedMm));
+              setActivePlateId('all');
+            }
+            saveGlobalSession({
+              activeProjectId: nextPrj.id,
+              explicitNewDraft: false,
+            });
+            syncProjectIdToUrl(nextPrj.id, false);
+          }
+        },
+        ctrl.signal
+      );
+
+      if (updatedProject) {
+        const newest = updatedProject.versions[updatedProject.versions.length - 1] ?? null;
+        setProject(updatedProject);
+        setViewedVersionNum(newest?.version ?? null);
+        if (newest && newest.parts.length > 0) {
+          setPlatePlan(createInitialMultiPlatePlan(newest.parts, bedMm));
+          setActivePlateId('all');
+        }
+        saveGlobalSession({
+          activeProjectId: updatedProject.id,
+          explicitNewDraft: false,
+        });
+        syncProjectIdToUrl(updatedProject.id, false);
+      }
+      await refreshProjects();
+    } catch (err) {
+      if ((err as Error)?.name !== 'AbortError') {
+        setRunError(err instanceof Error ? err.message : 'Errore durante la generazione CAD.');
+      }
+    } finally {
+      setRunning(false);
+      abortRef.current = null;
+    }
+  };
+
+  const handleAskAgentSplitForBed = (oversizedNames: string[]) => {
+    setMobileTab('chat');
+    const prompt = `Le seguenti parti superano il piatto ${bedMm.x} × ${bedMm.y} mm: ${oversizedNames.join(
+      ', '
+    )}. Dividile in sotto-parti separate che entrino comodamente nel piatto ${bedMm.x} × ${
+      bedMm.y
+    } mm aggiungendo un incastro meccanico pulito (coda di rondine o spine di allineamento con tolleranza FDM 0.25 mm) senza rovinare la funzionalità delle superfici attive. Restituisci ogni sotto-parte come chiave separata nel dict così verranno distribuite automaticamente su più piatti.`;
+    void handleSendMessage(prompt, []);
+  };
+
+  const handleAbortRun = () => {
+    abortRef.current?.abort();
+    notify('Esecuzione interrotta');
+  };
+
+  const handleRecompileCode = async (code: string) => {
+    if (!project) return;
+    setRecompiling(true);
+    setRecompileError(null);
+    try {
+      const updated = await recompileProjectCodeApi(
+        project.id,
+        code,
+        activeVersionObj?.version
+      );
+      const newest = updated.versions[updated.versions.length - 1] ?? null;
+      setProject(updated);
+      setViewedVersionNum(newest?.version ?? null);
+      if (newest && newest.parts.length > 0) {
+        setPlatePlan(createInitialMultiPlatePlan(newest.parts, bedMm));
+        setActivePlateId('all');
+      }
+      await refreshProjects();
+      notify(`Ricompilato come versione v${newest?.version ?? updated.currentVersion}`);
+    } catch (err) {
+      setRecompileError(err instanceof Error ? err.message : 'Errore compilazione.');
+    } finally {
+      setRecompiling(false);
+    }
+  };
+
+  // Draggable split pane resizers
+  const startResize = (side: 'left' | 'right', startEvent: React.PointerEvent) => {
+    startEvent.preventDefault();
+    const startX = startEvent.clientX;
+    const startChatW = layout.chatWidthPx;
+    const startInspW = layout.inspectorWidthPx;
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - startX;
+      if (side === 'left') {
+        const nextW = Math.min(580, Math.max(310, startChatW + dx));
+        setLayout((prev) => ({ ...prev, chatWidthPx: nextW }));
+      } else {
+        const nextW = Math.min(520, Math.max(300, startInspW - dx));
+        setLayout((prev) => ({ ...prev, inspectorWidthPx: nextW }));
+      }
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      document.body.classList.remove('is-resizing-panes');
+      setLayout((cur) => saveWorkspaceLayout(cur));
+    };
+
+    document.body.classList.add('is-resizing-panes');
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  const hasGemini = Boolean(browserKey || status?.hasGeminiKey);
+
+  const gridTemplateColumns = [
+    layout.chatCollapsed ? '0px' : `${layout.chatWidthPx}px`,
+    layout.chatCollapsed ? '0px' : '5px',
+    'minmax(0, 1fr)',
+    layout.inspectorCollapsed ? '0px' : '5px',
+    layout.inspectorCollapsed ? '0px' : `${layout.inspectorWidthPx}px`,
+  ].join(' ');
 
   return (
-    <div className="app-shell">
-      <header className="app-header">
-        <div className="brand-title">
-          <Box size={22} className="brand-icon" aria-hidden="true" />
-          <div>
-            <h1>STL Workbench</h1>
-            <span className="brand-subtitle">Foto → Mesh 3D &amp; CAD Parametrico per Stampa 3D</span>
+    <div className="v2-shell">
+      <header className="v2-header">
+        <div className="v2-brand">
+          <BrandLogo size={28} className="brand-logo" />
+          <div className="brand-copy">
+            <div className="brand-title-row">
+              <h1>FormaLab</h1>
+              <span className="brand-badge">CAD AI</span>
+            </div>
+            <span className="brand-sub">B-Rep · Multi-Piatto · Versioning</span>
           </div>
         </div>
 
-        {/* Mode Switcher */}
-        <nav className="mode-switcher" aria-label="Modalità di generazione 3D">
+        {/* Mobile / Narrow-Screen Segmented Switcher */}
+        <nav className="mobile-pane-tabs" aria-label="Sezioni area di lavoro">
           <button
             type="button"
-            className={`mode-tab ${mode === 'organic' ? 'active' : ''}`}
-            aria-pressed={mode === 'organic'}
-            onClick={() => setMode('organic')}
+            className={`mobile-pane-tab ${mobileTab === 'chat' ? 'active' : ''}`}
+            onClick={() => setMobileTab('chat')}
           >
-            <Sparkles size={15} aria-hidden="true" />
-            <span>1. Foto → 3D Organico</span>
+            <MessageSquare size={13} aria-hidden="true" />
+            <span>Chat</span>
           </button>
           <button
             type="button"
-            className={`mode-tab ${mode === 'cad' ? 'active' : ''}`}
-            aria-pressed={mode === 'cad'}
-            onClick={() => setMode('cad')}
+            className={`mobile-pane-tab ${mobileTab === 'viewport' ? 'active' : ''}`}
+            onClick={() => setMobileTab('viewport')}
           >
-            <Compass size={15} aria-hidden="true" />
-            <span>2. Pezzo Tecnico / CAD</span>
+            <Box size={13} aria-hidden="true" />
+            <span>3D ({platePlan?.plates.length ?? 1})</span>
           </button>
           <button
             type="button"
-            className={`mode-tab ${mode === 'print' ? 'active' : ''}`}
-            aria-pressed={mode === 'print'}
-            onClick={() => setMode('print')}
+            className={`mobile-pane-tab ${mobileTab === 'inspector' ? 'active' : ''}`}
+            onClick={() => setMobileTab('inspector')}
           >
-            <Printer size={15} aria-hidden="true" />
-            <span>3. Prepara Stampa (.3MF)</span>
+            <Layers size={13} aria-hidden="true" />
+            <span>Versioni &amp; Export</span>
           </button>
         </nav>
 
-        {/* API Status Indicators & Browser Key Config */}
-        <div className="api-status-pills" aria-label="Stato configurazione API">
-          {backendOffline ? (
-            <span className="env-pill pill-err">
-              <AlertCircle size={13} aria-hidden="true" /> Backend offline (:3001)
+        <div className="v2-status-bar">
+          {noticeText && (
+            <span className="live-toast-pill" role="status" aria-live="polite">
+              <CheckCircle2 size={12} aria-hidden="true" />
+              <span>{noticeText}</span>
+            </span>
+          )}
+
+          {offline ? (
+            <span className="status-pill pill-err" title="Backend non raggiungibile, riconnessione automatica in corso">
+              <AlertCircle size={13} aria-hidden="true" /> Backend offline...
             </span>
           ) : (
             <>
-              <span className={`env-pill ${effectiveApiStatus?.hasGeminiKey ? 'pill-ok' : 'pill-warn'}`}>
-                {effectiveApiStatus?.hasGeminiKey ? (
-                  <CheckCircle2 size={13} aria-hidden="true" />
-                ) : (
-                  <AlertCircle size={13} aria-hidden="true" />
-                )}
-                <span>
-                  Gemini API:{' '}
-                  {hasBrowserGemini
-                    ? 'Attiva (Browser)'
-                    : apiStatus?.hasGeminiKey
-                    ? 'Attiva (Server)'
-                    : 'Non configurata'}
-                </span>
+              <span
+                className={`status-pill ${status?.pythonKernelReady ? 'pill-ok' : 'pill-err'}`}
+                title="Motore CAD parametrico Python build123d / OpenCASCADE (locale e gratuito)"
+              >
+                <span className={`status-dot ${status?.pythonKernelReady ? 'dot-ok' : 'dot-err'}`} />
+                <span>build123d</span>
               </span>
-              <span className={`env-pill ${effectiveApiStatus?.hasHfToken ? 'pill-ok' : 'pill-neutral'}`}>
-                <Layers size={13} aria-hidden="true" />
-                <span>
-                  HF Token:{' '}
-                  {hasBrowserHf
-                    ? 'Attivo (Browser)'
-                    : apiStatus?.hasHfToken
-                    ? 'Attivo (Server)'
-                    : 'Free Anonimo'}
-                </span>
+              <span
+                className={`status-pill ${hasGemini ? 'pill-ok' : 'pill-warn'}`}
+                title={`Modello agente: ${status?.agentModel || 'gemini-3-flash-preview'}`}
+              >
+                <span className={`status-dot ${hasGemini ? 'dot-ok' : 'dot-warn'}`} />
+                <span>{status?.agentModel?.replace(/^gemini-/, '').replace(/-preview$/, '') || '3-flash'}</span>
               </span>
             </>
           )}
-          <button type="button" className="btn-api-keys" onClick={openKeysDialog}>
+
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            onClick={() => {
+              setKeyDraft(browserKey);
+              setShowKey(false);
+              keysDialogRef.current?.showModal();
+            }}
+          >
             <KeyRound size={13} aria-hidden="true" />
             <span>Chiavi API</span>
           </button>
         </div>
       </header>
 
-      <main className="workbench-main">
-        {/* Left Control Column */}
-        <aside className="control-sidebar" aria-label="Configurazione input e generazione">
-          <div className="sidebar-mode-intro">
-            {mode === 'organic' ? (
-              <>
-                <h2>Foto → 3D Organico (Image-to-3D)</h2>
-                <p>
-                  Ideale per miniature, statue, oggetti artistici e forme libere tramite Hugging Face Spaces gratuiti.
-                </p>
-              </>
-            ) : mode === 'cad' ? (
-              <>
-                <h2>Pezzo Tecnico / CAD (Foto + Misure)</h2>
-                <p>
-                  Ideale per staffe, supporti, boccole, ganci e ricambi funzionali in scala millimetrica esatta.
-                </p>
-              </>
-            ) : (
-              <>
-                <h2>Prepara Stampa .3MF (Bambu Studio)</h2>
-                <p>
-                  Ottimizza stampante, filamenti Bambu Lab, colori AMS, supporti e parametri con export .3MF pronto da aprire in Bambu Studio.
-                </p>
-              </>
-            )}
-          </div>
+      <main
+        className={`v2-main mobile-active-${mobileTab}`}
+        style={{ '--desktop-grid-cols': gridTemplateColumns } as React.CSSProperties}
+      >
+        <div className={`pane-slot slot-chat ${layout.chatCollapsed ? 'is-collapsed' : ''}`}>
+          <AgentChatPane
+            project={project}
+            projectList={projectList}
+            hydrating={hydrating}
+            viewedVersion={activeVersionObj?.version ?? null}
+            latestVersionNumber={latestVersionObj?.version ?? null}
+            focusComposerTick={focusComposerTick}
+            initialScrollTop={initialScrollTop}
+            running={running}
+            liveStatus={liveStatus}
+            liveSteps={liveSteps}
+            liveThought={liveThought}
+            error={runError}
+            onSelectProject={handleSelectProject}
+            onNewProject={handleNewProject}
+            onRenameProject={handleRenameProject}
+            onDeleteProject={handleDeleteProject}
+            onSelectVersion={handleSelectVersion}
+            onReturnToLatestVersion={
+              latestVersionObj ? () => handleSelectVersion(latestVersionObj.version) : undefined
+            }
+            onScrollPositionChange={handleScrollPositionChange}
+            onSendMessage={handleSendMessage}
+            onAbortRun={handleAbortRun}
+            onOpenRenderLightbox={openLightbox}
+          />
+        </div>
 
-          <div hidden={mode !== 'organic'}>
-            <OrganicModePanel
-              apiStatus={effectiveApiStatus}
-              onModelGenerated={addPlateObject}
-            />
-          </div>
-
-          <div hidden={mode !== 'cad'}>
-            <CadModePanel
-              apiStatus={effectiveApiStatus}
-              onModelsGenerated={handleCadModelsGenerated}
-              onCaptureSnapshot={handleCaptureSnapshot}
-            />
-          </div>
-
-          <div hidden={mode !== 'print'}>
-            <PrintPrepPanel
-              state={printState}
-              onChangeState={setPrintState}
-              plan={printPlan}
-              warnings={compatibilityWarnings}
-              analysis={geometryAnalysis}
-              onPlateObjects={onPlateObjects}
-              viewerVisualMode={viewerVisualMode}
-              onChangeViewerVisualMode={setViewerVisualMode}
-              onApplyOptimalOrientation={handleApplyOptimalOrientation}
-              onImport3DFiles={handleImport3DFiles}
-              onExport3mf={handleExport3mf}
-              onCaptureSnapshot={handleCaptureSnapshot}
-              apiStatus={effectiveApiStatus}
-              defaultExportName={selectedObject?.name ?? 'progetto_bambu'}
-            />
-          </div>
-        </aside>
-
-        {/* Right 3D Print Plate & STL/3MF Export Area */}
-        <Viewer3DPanel
-          objects={objects}
-          selectedObjectId={selectedObjectId}
-          storageWarning={storageWarning}
-          visualMode={mode === 'print' ? viewerVisualMode : 'standard'}
-          overhangThresholdDeg={printPlan.effectiveSettings.support_threshold_angle}
-          amsSlots={printState.slots}
-          objectSlotMap={printState.objectSlotMap}
-          heightBands={printState.heightBands}
-          syncedPrinterBed={
-            mode === 'print'
-              ? {
-                  widthMm: activePrinter.buildVolume.x,
-                  depthMm: activePrinter.buildVolume.y,
-                  label: activePrinter.shortName,
-                }
-              : null
+        {/* Left Resizer Divider */}
+        <div
+          className={`pane-resizer ${layout.chatCollapsed ? 'is-collapsed' : ''}`}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Ridimensiona pannello chat"
+          title="Trascina per ridimensionare (doppio click per reset)"
+          onPointerDown={(e) => startResize('left', e)}
+          onDoubleClick={() =>
+            setLayout((cur) => saveWorkspaceLayout({ ...cur, chatWidthPx: 400 }))
           }
-          onRegisterSnapshotGetter={handleRegisterSnapshotGetter}
-          onQuickExport3mf={(name) => handleExport3mf(name)}
-          onAddObject={addPlateObject}
-          onUpdateSelectedGeometry={handleUpdateSelectedGeometry}
-          onSelectObject={handleSelectObject}
-          onToggleObjectOnPlate={handleToggleObjectOnPlate}
-          onDeleteObject={handleDeleteObject}
-          onClearHistory={handleClearHistory}
         />
+
+        <div className="pane-slot slot-viewport">
+          <CadViewport3D
+            plan={platePlan}
+            activePlateId={activePlateId}
+            onSelectPlate={setActivePlateId}
+            selectedInstanceId={selectedInstanceId}
+            onSelectInstance={setSelectedInstanceId}
+            bedMm={bedMm}
+            onChangeBed={handleChangeBed}
+            onAutoArrange={handleAutoArrange}
+            onAddEmptyPlate={handleAddEmptyPlate}
+            onRotateInstance={handleRotateInstance}
+            onDuplicatePart={handleDuplicatePart}
+            onMoveInstanceToPlate={handleMoveInstanceToPlate}
+            onRemoveInstance={handleRemoveInstance}
+            chatCollapsed={layout.chatCollapsed}
+            inspectorCollapsed={layout.inspectorCollapsed}
+            onToggleChatCollapsed={() =>
+              setLayout((cur) =>
+                saveWorkspaceLayout({ ...cur, chatCollapsed: !cur.chatCollapsed })
+              )
+            }
+            onToggleInspectorCollapsed={() =>
+              setLayout((cur) =>
+                saveWorkspaceLayout({ ...cur, inspectorCollapsed: !cur.inspectorCollapsed })
+              )
+            }
+            versionTag={
+              activeVersionObj ? `${project?.id}_v${activeVersionObj.version}` : undefined
+            }
+          />
+        </div>
+
+        {/* Right Resizer Divider */}
+        <div
+          className={`pane-resizer ${layout.inspectorCollapsed ? 'is-collapsed' : ''}`}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Ridimensiona pannello ispettore"
+          title="Trascina per ridimensionare (doppio click per reset)"
+          onPointerDown={(e) => startResize('right', e)}
+          onDoubleClick={() =>
+            setLayout((cur) => saveWorkspaceLayout({ ...cur, inspectorWidthPx: 356 }))
+          }
+        />
+
+        <div className={`pane-slot slot-inspector ${layout.inspectorCollapsed ? 'is-collapsed' : ''}`}>
+          <ProjectInspector
+            project={project}
+            version={activeVersionObj}
+            latestVersionNumber={latestVersionObj?.version ?? null}
+            plan={platePlan}
+            activePlateId={activePlateId}
+            selectedInstanceId={selectedInstanceId}
+            onSelectVersion={handleSelectVersion}
+            onResumeFromVersion={handleResumeFromVersion}
+            onSelectPlate={setActivePlateId}
+            onSelectInstance={setSelectedInstanceId}
+            onAutoArrange={handleAutoArrange}
+            onAddEmptyPlate={handleAddEmptyPlate}
+            onRotateInstance={handleRotateInstance}
+            onDuplicatePart={handleDuplicatePart}
+            onMoveInstanceToPlate={handleMoveInstanceToPlate}
+            onRemoveInstance={handleRemoveInstance}
+            onAskAgentSplitForBed={handleAskAgentSplitForBed}
+            onOpenRenderLightbox={openLightbox}
+            onRecompileCode={handleRecompileCode}
+            onNotify={notify}
+            recompiling={recompiling}
+            recompileError={recompileError}
+            agentRunning={running}
+          />
+        </div>
       </main>
 
+      {/* 4-View Inspection Sheet / Reference Image Lightbox */}
+      <dialog
+        ref={lightboxDialogRef}
+        className="v2-dialog lightbox-dialog"
+        aria-label="Anteprima ingrandita"
+        {...({ closedby: 'any' } as Record<string, string>)}
+        onClick={handleDialogBackdropFallback}
+      >
+        <div className="dialog-header">
+          <h2>Ispezione Ingrandita</h2>
+          <button
+            type="button"
+            className="btn-icon-subtle"
+            aria-label="Chiudi anteprima"
+            onClick={() => lightboxDialogRef.current?.close()}
+          >
+            <X size={16} aria-hidden="true" />
+          </button>
+        </div>
+        {lightboxUrl && (
+          <div className="lightbox-img-wrap">
+            <img src={lightboxUrl} alt="Anteprima tecnica ingrandita" />
+          </div>
+        )}
+      </dialog>
+
+      {/* Browser API Key Modal */}
       <dialog
         ref={keysDialogRef}
-        className="api-keys-dialog"
-        aria-labelledby="api-keys-dialog-title"
-        onClick={(e) => {
-          if (e.target === keysDialogRef.current) {
-            keysDialogRef.current.close();
-          }
-        }}
+        className="v2-dialog keys-dialog"
+        aria-labelledby="v2-keys-title"
+        {...({ closedby: 'any' } as Record<string, string>)}
+        onClick={handleDialogBackdropFallback}
       >
-        <form className="api-keys-form" onSubmit={handleSaveKeys}>
-          <div className="api-keys-dialog-header">
-            <h2 id="api-keys-dialog-title">Chiavi API personali (solo browser)</h2>
+        <form
+          className="keys-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            saveBrowserGeminiKey(keyDraft);
+            setBrowserKey(keyDraft.trim());
+            keysDialogRef.current?.close();
+            notify('Chiave API salvata');
+          }}
+        >
+          <div className="dialog-header">
+            <h2 id="v2-keys-title">Gemini API Key (opzionale, solo browser)</h2>
             <button
               type="button"
-              className="btn-dialog-close"
-              onClick={() => keysDialogRef.current?.close()}
+              className="btn-icon-subtle"
               aria-label="Chiudi finestra chiavi API"
+              onClick={() => keysDialogRef.current?.close()}
             >
               <X size={16} aria-hidden="true" />
             </button>
           </div>
-
-          <p className="api-keys-note">
-            Le chiavi inserite qui vengono salvate esclusivamente nel <code>localStorage</code> del tuo browser
-            (sul tuo dispositivo) e inviate solo al momento della richiesta. Non vengono mai salvate sul server.
+          <p className="dialog-note">
+            Se il file <code>.env</code> della cartella padre ha già <code>GEMINI_API_KEY</code> configurata, non serve
+            inserirla qui. Un’eventuale chiave inserita resta salvata solo nel tuo browser.
           </p>
-
-          <div className="api-keys-field">
-            <label htmlFor={geminiInputId}>Gemini API Key (opzionale per CAD / Pre-check)</label>
-            <input
-              id={geminiInputId}
-              type={showSecrets ? 'text' : 'password'}
-              value={geminiDraft}
-              onChange={(e) => setGeminiDraft(e.target.value)}
-              placeholder="AIza..."
-              autoComplete="off"
-              spellCheck={false}
-            />
-          </div>
-
-          <div className="api-keys-field">
-            <label htmlFor={hfInputId}>Hugging Face Token (opzionale, per più quota ZeroGPU)</label>
-            <input
-              id={hfInputId}
-              type={showSecrets ? 'text' : 'password'}
-              value={hfDraft}
-              onChange={(e) => setHfDraft(e.target.value)}
-              placeholder="hf_..."
-              autoComplete="off"
-              spellCheck={false}
-            />
-          </div>
-
-          <div className="api-keys-toggle-row">
+          <label htmlFor={keyInputId} className="field-label">
+            Gemini API Key
+          </label>
+          <input
+            id={keyInputId}
+            type={showKey ? 'text' : 'password'}
+            value={keyDraft}
+            onChange={(e) => setKeyDraft(e.target.value)}
+            placeholder="AIza..."
+            autoComplete="off"
+            spellCheck={false}
+          />
+          <div className="keys-actions">
             <button
               type="button"
-              className="btn-secondary btn-compact"
-              onClick={() => setShowSecrets((v) => !v)}
+              className="btn-secondary btn-sm"
+              onClick={() => setShowKey((v) => !v)}
             >
-              {showSecrets ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />}
-              <span>{showSecrets ? 'Nascondi chiavi' : 'Mostra chiavi'}</span>
+              {showKey ? <EyeOff size={13} aria-hidden="true" /> : <Eye size={13} aria-hidden="true" />}
+              <span>{showKey ? 'Nascondi' : 'Mostra'}</span>
             </button>
-          </div>
-
-          <div className="api-keys-dialog-actions">
-            {(hasBrowserGemini || hasBrowserHf) && (
+            <div className="keys-right">
               <button
                 type="button"
-                className="btn-secondary btn-danger-outline"
-                onClick={handleClearKeys}
-              >
-                Cancella chiavi
-              </button>
-            )}
-            <div className="api-keys-actions-right">
-              <button
-                type="button"
-                className="btn-secondary"
+                className="btn-secondary btn-sm"
                 onClick={() => keysDialogRef.current?.close()}
               >
                 Annulla
               </button>
-              <button type="submit" className="btn-primary">
-                Salva nel browser
+              <button type="submit" className="btn-primary btn-sm">
+                Salva
               </button>
             </div>
           </div>

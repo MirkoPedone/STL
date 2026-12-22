@@ -1,10 +1,40 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#0d1117"/>
-  <rect x="2" y="2" width="60" height="60" rx="12" fill="none" stroke="#2b323c" stroke-width="2"/>
-  <!-- Isometric 3D cube matching CAD / STL Workbench -->
-  <polygon points="32,12 50,22.5 50,43.5 32,54 14,43.5 14,22.5" fill="#161b22" stroke="#38bdf8" stroke-width="3" stroke-linejoin="round"/>
-  <polyline points="14,22.5 32,33 50,22.5" fill="none" stroke="#38bdf8" stroke-width="2.5" stroke-linejoin="round"/>
-  <line x1="32" y1="33" x2="32" y2="54" stroke="#38bdf8" stroke-width="2.5" stroke-linecap="round"/>
-  <!-- Subtle Z-axis highlight dot -->
-  <circle cx="32" cy="33" r="2.8" fill="#e6edf3"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#142033" />
+      <stop offset="100%" stop-color="#090d14" />
+    </linearGradient>
+    <linearGradient id="topFace" x1="14" y1="12" x2="50" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7dd3fc" />
+      <stop offset="100%" stop-color="#38bdf8" />
+    </linearGradient>
+    <linearGradient id="leftFace" x1="12" y1="22" x2="32" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0284c7" />
+      <stop offset="100%" stop-color="#0369a1" />
+    </linearGradient>
+    <linearGradient id="rightFace" x1="32" y1="26" x2="52" y2="54" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1e3a5f" />
+      <stop offset="100%" stop-color="#0f213a" />
+    </linearGradient>
+  </defs>
+
+  <!-- Squircle dark badge -->
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bg)" stroke="#2b3d57" stroke-width="2" />
+
+  <!-- Isometric B-Rep 3D CAD cube -->
+  <!-- Top face -->
+  <polygon points="32,12 51,22.5 32,33 13,22.5" fill="url(#topFace)" />
+  <!-- Left face -->
+  <polygon points="13,22.5 32,33 32,53 13,42.5" fill="url(#leftFace)" />
+  <!-- Right face -->
+  <polygon points="51,22.5 51,42.5 32,53 32,33" fill="url(#rightFace)" />
+
+  <!-- Precision CAD groove / 3D-print layer accent lines -->
+  <path d="M16.5,31.5 L28.5,38.1" stroke="#bae6fd" stroke-width="2" stroke-linecap="round" opacity="0.72" />
+  <path d="M16.5,37.8 L28.5,44.4" stroke="#7dd3fc" stroke-width="2" stroke-linecap="round" opacity="0.52" />
+
+  <!-- Crisp technical highlight on top ridge -->
+  <path d="M32,12 L51,22.5 L32,33 L13,22.5 Z" stroke="#e0f2fe" stroke-width="1.2" stroke-linejoin="round" opacity="0.75" />
+  <!-- Center precision node -->
+  <circle cx="32" cy="22.5" r="3" fill="#090d14" stroke="#e0f2fe" stroke-width="1.5" />
 </svg>
