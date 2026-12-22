@@ -1,0 +1,380 @@
+import { strToU8, zipSync } from 'fflate';
+import * as THREE from 'three';
+import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
+import { STLExporter } from 'three/examples/jsm/exporters/STLExporter.js';
+import type { BuildPlateLayout, MultiPlatePlan } from './platePacker';
+
+function escapeXml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function makeUuid(seed: number): string {
+  const hex = (n: number, len: number) =>
+    Math.abs(n).toString(16).padStart(len, '0').slice(0, len);
+  const t = Date.now() & 0xffffffff;
+  return `${hex(t + seed * 7919, 8)}-${hex(seed * 104729, 4)}-4${hex(
+    seed * 3571,
+    3
+  )}-a${hex(seed * 997, 3)}-${hex(t ^ (seed * 65537), 12)}`;
+}
+
+function sanitizeSlug(raw: string): string {
+  return (
+    raw
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+      .replace(/^_+|_+$/g, '') || 'progetto_cad_v2'
+  );
+}
+
+function buildSubObjectModelXml(
+  geometry: THREE.BufferGeometry,
+  objectUuid: string
+): { xml: string; faceCount: number; minZ: number } {
+  const nonIndexed = geometry.index ? geometry.toNonIndexed() : geometry;
+  const pos = nonIndexed.getAttribute('position');
+  const vertMap = new Map<string, number>();
+  const vertLines: string[] = [];
+  const triLines: string[] = [];
+  let minZ = Infinity;
+
+  const getVertIndex = (x: number, y: number, z: number): number => {
+    const rx = Number(x.toFixed(4));
+    const ry = Number(y.toFixed(4));
+    const rz = Number(z.toFixed(4));
+    if (rz < minZ) minZ = rz;
+    const key = `${rx}|${ry}|${rz}`;
+    const existing = vertMap.get(key);
+    if (existing !== undefined) return existing;
+    const idx = vertLines.length;
+    vertMap.set(key, idx);
+    vertLines.push(`     <vertex x="${rx}" y="${ry}" z="${rz}"/>`);
+    return idx;
+  };
+
+  for (let i = 0; i < pos.count; i += 3) {
+    const v1 = getVertIndex(pos.getX(i), pos.getY(i), pos.getZ(i));
+    const v2 = getVertIndex(pos.getX(i + 1), pos.getY(i + 1), pos.getZ(i + 1));
+    const v3 = getVertIndex(pos.getX(i + 2), pos.getY(i + 2), pos.getZ(i + 2));
+    if (v1 !== v2 && v2 !== v3 && v1 !== v3) {
+      triLines.push(`     <triangle v1="${v1}" v2="${v2}" v3="${v3}"/>`);
+    }
+  }
+
+  if (nonIndexed !== geometry) nonIndexed.dispose();
+  if (!Number.isFinite(minZ)) minZ = 0;
+
+  const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" requiredextensions="p">
+ <resources>
+  <object id="1" p:UUID="${objectUuid}" type="model">
+   <mesh>
+    <vertices>
+${vertLines.join('\n')}
+    </vertices>
+    <triangles>
+${triLines.join('\n')}
+    </triangles>
+   </mesh>
+  </object>
+ </resources>
+ <build/>
+</model>
+`;
+
+  return { xml, faceCount: triLines.length, minZ };
+}
+
+function buildRotationZTransform(
+  rotDeg: number,
+  tx: number,
+  ty: number,
+  tz: number
+): string {
+  const rad = (rotDeg * Math.PI) / 180;
+  const c = Math.abs(Math.cos(rad)) < 1e-6 ? 0 : Number(Math.cos(rad).toFixed(6));
+  const s = Math.abs(Math.sin(rad)) < 1e-6 ? 0 : Number(Math.sin(rad).toFixed(6));
+  // 3MF 4x3 row-major affine matrix: [m00 m01 m02 m10 m11 m12 m20 m21 m22 m30 m31 m32]
+  // For point [x y z 1] * M: x' = c*x - s*y + tx, y' = s*x + c*y + ty
+  return `${c} ${s} 0 ${-s} ${c} 0 0 0 1 ${tx.toFixed(4)} ${ty.toFixed(4)} ${tz.toFixed(4)}`;
+}
+
+function triggerDownload(bytes: Uint8Array, fileName: string, mimeType: string): void {
+  const blob = new Blob([bytes as unknown as BlobPart], { type: mimeType });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = fileName;
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+/**
+ * Exports a Bambu Studio-compatible multi-plate (or single-plate) .3MF archive
+ * with exact per-plate positions, Z rotations, and Metadata/model_settings.config `<plate>` blocks.
+ */
+export async function exportMultiPlate3mf(
+  projectTitle: string,
+  plan: MultiPlatePlan,
+  onlyPlateId?: number
+): Promise<{ plateCount: number; itemCount: number; fileName: string }> {
+  const targetPlates = (
+    onlyPlateId
+      ? plan.plates.filter((p) => p.plateId === onlyPlateId)
+      : plan.plates
+  ).filter((p) => p.items.length > 0);
+
+  if (targetPlates.length === 0) {
+    throw new Error('Nessun oggetto presente nei piatti da esportare.');
+  }
+
+  const loader = new STLLoader();
+  const meshCache = new Map<
+    string,
+    { partModelPath: string; faceCount: number; minZ: number }
+  >();
+  const zipEntries: Record<string, Uint8Array> = {};
+  const modelRelsEntries: string[] = [];
+
+  // Load each unique STL once and embed as /3D/Objects/object_N.model
+  let uniqueObjCounter = 0;
+  for (const plate of targetPlates) {
+    for (const inst of plate.items) {
+      if (meshCache.has(inst.partMeta.stlUrl)) continue;
+      const res = await fetch(inst.partMeta.stlUrl);
+      if (!res.ok) continue;
+      const buf = await res.arrayBuffer();
+      const geom = loader.parse(buf);
+      uniqueObjCounter++;
+      const subPath = `/3D/Objects/object_${uniqueObjCounter}.model`;
+      const zipPath = `3D/Objects/object_${uniqueObjCounter}.model`;
+      const subUuid = makeUuid(uniqueObjCounter * 17 + 1);
+      const { xml, faceCount, minZ } = buildSubObjectModelXml(geom, subUuid);
+      geom.dispose();
+
+      zipEntries[zipPath] = strToU8(xml);
+      modelRelsEntries.push(
+        ` <Relationship Target="${subPath}" Id="rel-${uniqueObjCounter}" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>`
+      );
+      meshCache.set(inst.partMeta.stlUrl, {
+        partModelPath: subPath,
+        faceCount,
+        minZ,
+      });
+    }
+  }
+
+  const rootResourceObjects: string[] = [];
+  const rootBuildItems: string[] = [];
+  const modelSettingsObjects: string[] = [];
+  const plateBlocksXml: string[] = [];
+  const assembleItemsXml: string[] = [];
+
+  const bedCenterX = plan.bedMm.x / 2;
+  const bedCenterY = plan.bedMm.y / 2;
+  // Bambu Studio arranges multi-plate world coordinates along +X with (bedX + 40) spacing
+  const bambuPlateStrideX = plan.bedMm.x + 40;
+
+  let nextRootObjId = 2;
+  let identifyCounter = 1;
+
+  targetPlates.forEach((plate, plateIdx) => {
+    const exportedPlateNum = plateIdx + 1;
+    const plateOriginX = plateIdx * bambuPlateStrideX;
+    const plateInstancesXml: string[] = [];
+    const plateBboxObjects: Array<{ id: number; name: string; layer_height: number }> = [];
+
+    for (const inst of plate.items) {
+      const cached = meshCache.get(inst.partMeta.stlUrl);
+      if (!cached) continue;
+
+      const rootObjId = nextRootObjId++;
+      const rootObjUuid = makeUuid(rootObjId * 31 + 2);
+      const compUuid = makeUuid(rootObjId * 31 + 3);
+      const itemUuid = makeUuid(rootObjId * 31 + 4);
+      const safeName = escapeXml(
+        inst.copyIndex > 1 ? `${inst.partName}_${inst.copyIndex}` : inst.partName
+      );
+
+      // Position inside this Bambu plate (origin = front-left 0,0) + multi-plate stride
+      const tx = plateOriginX + bedCenterX + inst.localX;
+      const ty = bedCenterY + inst.localY;
+      const tz = -cached.minZ;
+      const transformStr = buildRotationZTransform(inst.rotationZDeg, tx, ty, tz);
+
+      rootResourceObjects.push(`  <object id="${rootObjId}" p:UUID="${rootObjUuid}" type="model">
+   <components>
+    <component p:path="${cached.partModelPath}" objectid="1" p:UUID="${compUuid}" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>
+   </components>
+  </object>`);
+
+      rootBuildItems.push(
+        `  <item objectid="${rootObjId}" p:UUID="${itemUuid}" transform="${transformStr}" printable="1"/>`
+      );
+
+      modelSettingsObjects.push(`  <object id="${rootObjId}">
+    <metadata key="name" value="${safeName}"/>
+    <metadata key="extruder" value="1"/>
+    <part id="1" subtype="normal_part">
+      <metadata key="name" value="${safeName}"/>
+      <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>
+      <metadata key="source_file" value="${safeName}.stl"/>
+      <metadata key="source_object_id" value="0"/>
+      <metadata key="source_volume_id" value="0"/>
+      <metadata key="extruder" value="1"/>
+      <metadata face_count="${cached.faceCount}"/>
+    </part>
+  </object>`);
+
+      plateInstancesXml.push(`    <model_instance>
+      <metadata key="object_id" value="${rootObjId}"/>
+      <metadata key="instance_id" value="0"/>
+      <metadata key="identify_id" value="${identifyCounter++}"/>
+    </model_instance>`);
+
+      assembleItemsXml.push(
+        `   <assemble_item object_id="${rootObjId}" instance_id="0" transform="1 0 0 0 1 0 0 0 1 0 0 0" offset="0 0 0"/>`
+      );
+
+      plateBboxObjects.push({
+        id: rootObjId,
+        name: inst.copyIndex > 1 ? `${inst.partName}_${inst.copyIndex}` : inst.partName,
+        layer_height: 0.2,
+      });
+    }
+
+    plateBlocksXml.push(`  <plate>
+    <metadata key="plater_id" value="${exportedPlateNum}"/>
+    <metadata key="plater_name" value="${escapeXml(plate.label)}"/>
+    <metadata key="locked" value="false"/>
+${plateInstancesXml.join('\n')}
+  </plate>`);
+
+    zipEntries[`Metadata/plate_${exportedPlateNum}.json`] = strToU8(
+      JSON.stringify({ version: 2, bbox_objects: plateBboxObjects }, null, 2)
+    );
+  });
+
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const safeTitle = escapeXml(projectTitle || 'STL_Workbench_v2');
+
+  zipEntries['[Content_Types].xml'] = strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+ <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+ <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>
+ <Default Extension="config" ContentType="text/plain"/>
+ <Default Extension="json" ContentType="application/json"/>
+</Types>
+`);
+
+  zipEntries['_rels/.rels'] = strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+ <Relationship Target="/3D/3dmodel.model" Id="rel-1" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
+</Relationships>
+`);
+
+  zipEntries['3D/_rels/3dmodel.model.rels'] = strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+${modelRelsEntries.join('\n')}
+</Relationships>
+`);
+
+  zipEntries['3D/3dmodel.model'] = strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:BambuStudio="http://schemas.bambulab.com/package/2021" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" requiredextensions="p">
+ <metadata name="Application">BambuStudio-02.00.00.00</metadata>
+ <metadata name="BambuStudio:3mfVersion">1</metadata>
+ <metadata name="Title">${safeTitle}</metadata>
+ <metadata name="CreationDate">${todayIso}</metadata>
+ <metadata name="ModificationDate">${todayIso}</metadata>
+ <metadata name="Description">Generato con STL Workbench v2 (${targetPlates.length} piatti)</metadata>
+ <resources>
+${rootResourceObjects.join('\n')}
+ </resources>
+ <build p:UUID="${makeUuid(9999)}">
+${rootBuildItems.join('\n')}
+ </build>
+</model>
+`);
+
+  zipEntries['Metadata/model_settings.config'] = strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<config>
+${modelSettingsObjects.join('\n')}
+${plateBlocksXml.join('\n')}
+  <assemble>
+${assembleItemsXml.join('\n')}
+  </assemble>
+</config>
+`);
+
+  const zipped = zipSync(zipEntries, { level: 6 });
+  const slug = sanitizeSlug(projectTitle);
+  const fileName = onlyPlateId
+    ? `${slug}_piatto_${onlyPlateId}.3mf`
+    : targetPlates.length > 1
+    ? `${slug}_${targetPlates.length}_piatti_bambu.3mf`
+    : `${slug}.3mf`;
+
+  triggerDownload(
+    zipped,
+    fileName,
+    'application/vnd.ms-package.3dmanufacturing-3dmodel+xml'
+  );
+
+  return {
+    plateCount: targetPlates.length,
+    itemCount: identifyCounter - 1,
+    fileName,
+  };
+}
+
+/**
+ * Exports all items arranged on ONE specific plate as a single merged binary STL file.
+ */
+export async function exportSinglePlateStl(
+  projectTitle: string,
+  plate: BuildPlateLayout
+): Promise<void> {
+  if (plate.items.length === 0) return;
+
+  const loader = new STLLoader();
+  const group = new THREE.Group();
+  const geomCache = new Map<string, THREE.BufferGeometry>();
+
+  for (const inst of plate.items) {
+    let baseGeom = geomCache.get(inst.partMeta.stlUrl);
+    if (!baseGeom) {
+      const res = await fetch(inst.partMeta.stlUrl);
+      if (!res.ok) continue;
+      baseGeom = loader.parse(await res.arrayBuffer());
+      geomCache.set(inst.partMeta.stlUrl, baseGeom);
+    }
+
+    const cloned = baseGeom.clone();
+    cloned.rotateZ((inst.rotationZDeg * Math.PI) / 180);
+    cloned.translate(inst.localX, inst.localY, 0);
+    cloned.computeVertexNormals();
+    group.add(new THREE.Mesh(cloned));
+  }
+
+  group.updateMatrixWorld(true);
+  const exporter = new STLExporter();
+  const dataView = exporter.parse(group, { binary: true }) as DataView;
+  const bytes = new Uint8Array(dataView.buffer, dataView.byteOffset, dataView.byteLength);
+
+  const fileName = `${sanitizeSlug(projectTitle)}_piatto_${plate.plateId}.stl`;
+  triggerDownload(bytes, fileName, 'model/stl');
+
+  group.traverse((obj) => {
+    if ((obj as THREE.Mesh).isMesh) {
+      (obj as THREE.Mesh).geometry.dispose();
+    }
+  });
+  for (const g of geomCache.values()) g.dispose();
+}

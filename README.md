@@ -34,3 +34,9 @@ Webapp locale con doppia pipeline reale (nessun mock e nessun abbonamento a paga
    Apri **`http://localhost:5173`** nel browser (il backend API gira automaticamente su `http://localhost:3001`).
 
 > **Test rapido senza API:** puoi trascinare subito nel Viewer 3D qualsiasi file `.stl` o `.glb` locale (incluso il file di prova `examples/staffa_L_60x35x40mm.stl`) per testare piatto, riscalatura in mm, orientamento ed esportazione `.STL` binaria.
+
+---
+
+## STL Workbench v2 (`v2/`) — Agente CAD B-Rep + Multi-Piatto
+
+Nella cartella [`v2/`](v2/README.md) è disponibile la nuova versione agentica basata su **tool loop Gemini**, kernel CAD B-Rep **`build123d` (OpenCASCADE)** con export **`.STL` + `.STEP` + `.3MF` multi-piatto**, ispezione visiva automatica su scheda a 4 viste e gestione automatica dei piatti stile Bambu Studio (`cd v2 && npm run dev` su `http://localhost:5174`).

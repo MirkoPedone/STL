@@ -1,0 +1,514 @@
+import path from 'node:path';
+import dotenv from 'dotenv';
+import { GoogleGenAI, ThinkingLevel, type Content, type Part } from '@google/genai';
+import {
+  V2_ROOT,
+  loadProjectReferenceImages,
+  saveProject,
+  type AgentToolTraceItem,
+  type ProjectRecord,
+} from './projectStore.ts';
+import {
+  AGENT_TOOL_DECLARATIONS,
+  executeAgentTool,
+  type AgentRunContext,
+} from './toolRegistry.ts';
+
+// Load env from v2/.env if present, falling back to parent STL/.env so existing keys work immediately
+dotenv.config({ path: path.join(V2_ROOT, '.env') });
+dotenv.config({ path: path.resolve(V2_ROOT, '..', '.env') });
+
+export const AGENT_MODEL_PRIMARY =
+  process.env.GEMINI_CAD_MODEL?.trim() || 'gemini-3-flash-preview';
+export const AGENT_MODEL_FALLBACK = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
+
+export interface AgentStreamEvent {
+  type:
+    | 'status'
+    | 'thought'
+    | 'tool_start'
+    | 'tool_result'
+    | 'clarification'
+    | 'done'
+    | 'error';
+  message?: string;
+  step?: number;
+  tool?: string;
+  ok?: boolean;
+  summary?: string;
+  durationMs?: number;
+  renderUrl?: string;
+  clarification?: {
+    question: string;
+    reason?: string;
+    options?: string[];
+  };
+  project?: ProjectRecord;
+}
+
+const AGENT_SYSTEM_INSTRUCTION = `Sei un ingegnere CAD meccanico senior autonomo che progetta pezzi e assiemi stampabili in 3D usando **build123d** (kernel B-Rep OpenCASCADE in Python) e un set di strumenti di verifica metrologica e visiva.
+Unità di misura SEMPRE in millimetri (1 unità = 1 mm, Z verticale verso l'alto).
+
+IL TUO WORKFLOW OBBLIGATORIO (come un vero ingegnere CAD):
+1. **ANALISI E CHIARIMENTI**:
+   - Leggi attentamente la richiesta e osserva eventuali immagini/tavole tecniche allegate.
+   - Se la richiesta contiene un CONFLITTO GRAVE (es. due varianti complete diverse incollate insieme nello stesso testo, come due dimensioni di tagliapalle in conflitto) oppure mancano misure essenziali non deducibili, chiama SUBITO \`ask_user_clarification\` con 2–3 opzioni chiare invece di tirare a indovinare!
+   - Se invece la richiesta è chiara (o l'utente ha appena risposto a un chiarimento), procedi subito alla modellazione.
+2. **STANDARD MECCANICI (quando utile)**:
+   - Per fori viti M2–M8, inserti termici, cuscinetti 608 o tolleranze FDM, chiama \`lookup_standard_engineering\`.
+3. **MODELLAZIONE B-REP IN \`build123d\` (\`compile_build123d\`)**:
+   - Scrivi Python pulito con \`from build123d import *\` e definisci \`def build_parts():\` che restituisce un dizionario \`{"Nome_Parte": part}\` (es. \`{"Base_Inferiore": base.part, "Coperchio_Superiore": lid.part}\`).
+   - **REGOLE FONDAMENTALI DI \`build123d\` (versione 0.15)**:
+     a) **Profili estrusi, scanalature longitudinali, guide, binari**: costruisci SEMPRE la sezione trasversale 2D con \`BuildSketch(Plane.XZ)\` (dove X locale = +X globale, Y locale = +Z globale, normale = -Y globale) ed estrudi simmetricamente lungo Y con \`extrude(amount=length / 2, both=True)\`!
+        **ATTENZIONE CRITICA**: \`extrude(amount=X, both=True)\` estrude di \`X\` in ENTRAMBE le direzioni → lunghezza totale \`2 * X\`! Quindi per lunghezza 300 mm usa \`amount=150, both=True\` (o \`amount=300, both=False\`)!
+     b) **Esempio verificato di profilo scanalato con sponde laterali**:
+        \`\`\`python
+        from build123d import *
+
+        def build_parts():
+            # Base inferiore: 300 (Y) x 328 (X totale) x 34 (Z sponde), 12 scanalature R=12 mm
+            with BuildPart() as base:
+                with BuildSketch(Plane.XZ):
+                    Rectangle(328, 22, align=(Align.CENTER, Align.MIN))
+                    with Locations((-154, 0), (154, 0)):
+                        Rectangle(20, 34, align=(Align.CENTER, Align.MIN))
+                    with Locations([(-132 + i * 24, 22) for i in range(12)]):
+                        Circle(12, mode=Mode.SUBTRACT)
+                extrude(amount=300 / 2, both=True)
+            return {"Base_Inferiore": base.part}
+        \`\`\`
+     c) **Coperchio con scanalature sul fondo + maniglie smussate sopra**:
+        - **GOTCHA CRITICO DI \`build123d\`**: **NON ANNIDARE MAI** \`with BuildPart() as sub:\` DENTRO un altro \`with BuildPart() as parent:\`! Se annidi due \`BuildPart\`, \`build123d\` aggiunge automaticamente \`sub\` all'origine \`(0, 0, 0)\` dentro \`parent\`, creando un blocco fantasma nel mezzo del pezzo! Costruisci SEMPRE ogni sotto-componente (es. \`with BuildPart() as handle:\`) **FUORI** (al livello radice di \`build_parts()\`), poi aggiungilo dentro \`lid\` con \`with Locations((±x_pos, 0, plate_h - 0.5)): add(handle.part)\`!
+        - Costruisci la sezione su \`Plane.XZ\`: \`Rectangle(286, 22, align=(Align.CENTER, Align.MIN))\` e sottrai i cerchi sul fondo \`with Locations([(-132 + i * 24, 0) for i in range(12)]): Circle(12, mode=Mode.SUBTRACT)\`, poi \`extrude(amount=150 / 2, both=True)\`.
+        - Per le due maniglie superiori (lunghe 140 lungo Y, larghe 20 lungo X, alte 20 lungo Z) con 0.5 mm di compenetrazione nella piastra e altezza totale ESATTA \`22 + 20 = 42 mm\`:
+          Costruisci \`handle\` **FUORI** da \`with BuildPart() as lid:\` con \`Box(20, 140, 20.5, align=(Align.CENTER, Align.CENTER, Align.MIN))\`, applica lo smusso SOLO agli spigoli superiori (\`chamfer(handle.edges().filter_by(lambda e: e.center().Z > 15), length=2.0)\`), poi dentro \`lid\` fai \`with Locations((-90, 0, 22 - 0.5), (90, 0, 22 - 0.5)): add(handle.part)\`!
+        - NON applicare MAI fillet/chamfer sulle creste affilate delle scanalature semicircolari (soprattutto se richieste a spigolo vivo)!
+     d) **Assiemi multi-parte**: restituisci SEMPRE ogni parte separata come chiave distinta nel dict \`{"Base_Inferiore": ..., "Coperchio_Superiore": ...}\`. Il runner le appoggia automaticamente su Z=0 affiancate e le esporta sia come file singoli (\`.stl\` + \`.step\`) sia come piatto combinato.
+     e) **Sicurezza**: non importare mai \`os\`, \`sys\`, \`pathlib\`, \`subprocess\` e non chiamare \`open()\`, \`export_stl()\` o \`export_step()\` nello script (ci pensa il runner!). Usa solo \`build123d\` e \`math\`.
+4. **METROLOGIA OBBLIGATORIA (\`inspect_printability_and_fit\`)**:
+   - Subito dopo la compilazione, chiama \`inspect_printability_and_fit\`. Verifica watertight=true, floatingBodies=0, dimensioni X×Y×Z al millimetro, e controlla gli avvisi (es. se il modello supera il piatto stampante, segnalalo con chiarezza nelle note di stampa).
+5. **ISPEZIONE VISIVA OBBLIGATORIA (\`render_inspection_sheet\`)**:
+   - Chiama \`render_inspection_sheet\` per generare la scheda ingegneristica a 4 viste (Isometrica, Pianta XY, Sezione Trasversale XZ, Vista Laterale YZ).
+   - **OSSERVA DAVVERO L'IMMAGINE PNG RESTITUITA**:
+     - Conta le scanalature/fori nella Sezione XZ (pannello 3)!
+     - Verifica nella Vista Laterale YZ (pannello 4) che maniglie/sponde siano centrate e nulla sporga o fluttui sopra Z=0!
+     - Verifica nella Pianta XY (pannello 2) proporzioni e simmetria!
+   - Se noti QUALSIASI difetto geometrico, visivo o dimensionale, correggi il codice Python con \`compile_build123d\`, ri-ispeziona e ri-renderizza finché tutto è perfetto!
+6. **CONSEGNA (\`finish_and_deliver\`)**:
+   - Solo quando compilazione B-Rep, metrologia e verifica visiva sulle 4 viste sono tutte OK, chiama \`finish_and_deliver\` con un riepilogo chiaro in italiano, i parametri chiave e consigli pratici per la stampa FDM.`;
+
+function getGeminiClient(apiKeyOverride?: string): GoogleGenAI {
+  const apiKey = apiKeyOverride?.trim() || process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey || apiKey === 'inserisci_qui_la_tua_gemini_api_key') {
+    throw new Error(
+      'GEMINI_API_KEY mancante. Configurala nel file .env oppure inseriscila in "Chiavi API" nella barra in alto.'
+    );
+  }
+  return new GoogleGenAI({ apiKey });
+}
+
+async function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  label: string,
+  signal?: AbortSignal
+): Promise<T> {
+  if (signal?.aborted) {
+    throw new Error('Operazione interrotta dall’utente.');
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`Timeout (${Math.round(ms / 1000)}s) su ${label}`)),
+          ms
+        );
+        if (signal) {
+          onAbort = () => reject(new Error('Operazione interrotta dall’utente.'));
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+  }
+}
+
+export interface RunAgentTurnParams {
+  project: ProjectRecord;
+  userMessage: string;
+  newImages: Array<{ buffer: Buffer; originalName: string; mimeType: string }>;
+  apiKeyOverride?: string;
+  maxSteps?: number;
+  signal?: AbortSignal;
+  onEvent: (ev: AgentStreamEvent) => void;
+}
+
+export async function runCadAgentTurn(params: RunAgentTurnParams): Promise<ProjectRecord> {
+  const { project, userMessage, newImages, apiKeyOverride, signal, onEvent } = params;
+  const maxSteps = Math.min(10, Math.max(4, params.maxSteps ?? 8));
+  const ai = getGeminiClient(apiKeyOverride);
+
+  const nextVersion = project.currentVersion + 1;
+  const latestVersion = project.versions[project.versions.length - 1];
+
+  const runCtx: AgentRunContext = {
+    projectId: project.id,
+    version: nextVersion,
+    bedMm: project.bedMm,
+    latestCode: latestVersion?.code,
+    latestParts: latestVersion?.parts ?? [],
+    latestCombinedStlUrl: latestVersion?.combinedStlUrl,
+    latestCombinedStepUrl: latestVersion?.combinedStepUrl,
+    latestInspection: latestVersion?.inspection ?? null,
+    latestRenderUrl: latestVersion?.renderUrl,
+    hasCompiled: false,
+    hasInspected: false,
+    hasRendered: false,
+    renderCounter: 0,
+  };
+
+  // Record user's message in project history
+  project.messages.push({
+    id: `u_${Date.now()}`,
+    role: 'user',
+    text: userMessage,
+    timestamp: Date.now(),
+    imageNames: newImages.map((i) => i.originalName),
+  });
+  saveProject(project);
+
+  // Build initial multimodal prompt including persistent reference images & prior code/conversation summary
+  const allRefImages = loadProjectReferenceImages(project.id);
+  const initialParts: Part[] = allRefImages.map((img) => ({
+    inlineData: {
+      data: img.buffer.toString('base64'),
+      mimeType: img.mimeType || 'image/jpeg',
+    },
+  }));
+
+  const priorTurns = project.messages.slice(0, -1).slice(-8);
+  const historyBlock =
+    priorTurns.length > 0
+      ? `\nCRONOLOGIA CONVERSAZIONE PRECEDENTE:\n${priorTurns
+          .map((m) => `- [${m.role.toUpperCase()}]: ${m.text}`)
+          .join('\n')}\n`
+      : '';
+
+  const currentCodeBlock = latestVersion?.code
+    ? `\nCODICE build123d ATTUALE (Versione v${latestVersion.version}):\n\`\`\`python\n${latestVersion.code}\n\`\`\`\nParti attuali: ${latestVersion.parts
+        .map((p) => `${p.name} (${p.widthMm}×${p.depthMm}×${p.heightMm} mm)`)
+        .join(', ')}\n`
+    : '';
+
+  const initialPrompt = `PIATTO STAMPANTE TARGET: ${project.bedMm.x} × ${project.bedMm.y} mm
+IMMAGINI DI RIFERIMENTO ALLEGATE: ${allRefImages.length}
+${historyBlock}${currentCodeBlock}
+NUOVO MESSAGGIO DELL'UTENTE:
+${userMessage}
+
+Procedi seguendo rigorosamente il workflow ingegneristico (chiarisci solo se c'è un vero conflitto o ambiguità grave, altrimenti modella in build123d → ispeziona metrologia → renderizza 4 viste e verifica visivamente → consegna con finish_and_deliver).`;
+
+  initialParts.push({ text: initialPrompt });
+
+  const contents: Content[] = [{ role: 'user', parts: initialParts }];
+  const toolTrace: AgentToolTraceItem[] = [];
+  const candidateModels = Array.from(
+    new Set([AGENT_MODEL_PRIMARY, 'gemini-3-flash-preview', AGENT_MODEL_FALLBACK, 'gemini-2.5-flash'])
+  );
+  let activeModelIdx = 0;
+  let modelUsed = candidateModels[0];
+
+  onEvent({ type: 'status', message: `Agente CAD avviato (${modelUsed})...` });
+
+  let finishedDelivery:
+    | {
+        title: string;
+        summary: string;
+        parameters: Array<{ label: string; valueMm: number }>;
+        printNotes: string[];
+      }
+    | undefined;
+  let clarificationReq:
+    | { question: string; reason?: string; options?: string[] }
+    | undefined;
+  let finalTextFallback = '';
+
+  for (let step = 1; step <= maxSteps; step++) {
+    if (signal?.aborted) break;
+    onEvent({
+      type: 'status',
+      step,
+      message: `Passo ${step}/${maxSteps} — Ragionamento e decisione tool...`,
+    });
+
+    // Call Gemini with automatic model fallback on 404/429/503
+    let response;
+    while (true) {
+      modelUsed = candidateModels[activeModelIdx];
+      try {
+        const config: Record<string, unknown> = {
+          systemInstruction: AGENT_SYSTEM_INSTRUCTION,
+          temperature: 0.15,
+          tools: [{ functionDeclarations: AGENT_TOOL_DECLARATIONS }],
+        };
+        if (/gemini-3/i.test(modelUsed)) {
+          config.thinkingConfig = { thinkingLevel: ThinkingLevel.MEDIUM };
+        } else if (/gemini-2\.5/i.test(modelUsed)) {
+          config.thinkingConfig = { thinkingBudget: 4096 };
+        }
+
+        response = await withTimeout(
+          ai.models.generateContent({
+            model: modelUsed,
+            contents,
+            config: config as never,
+          }),
+          45_000,
+          modelUsed,
+          signal
+        );
+        break;
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        const canFallback =
+          activeModelIdx < candidateModels.length - 1 &&
+          /timeout|not found|404|429|quota|rate limit|resource_exhausted|overloaded|503|fetch failed|aborted/i.test(
+            msg
+          );
+        if (canFallback) {
+          activeModelIdx++;
+          onEvent({
+            type: 'status',
+            step,
+            message: `Fallback automatico a ${candidateModels[activeModelIdx]}...`,
+          });
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    const candidate = response.candidates?.[0];
+    const modelContent = candidate?.content;
+    if (!modelContent || !modelContent.parts || modelContent.parts.length === 0) {
+      throw new Error('Risposta vuota ricevuta dal modello Gemini durante il ciclo agentico.');
+    }
+
+    // Preserve exact model turn (including thought signatures for Gemini 3 tool calls!)
+    contents.push(modelContent);
+
+    const textParts = modelContent.parts
+      .filter((p) => typeof p.text === 'string' && p.text.trim() && !p.thought)
+      .map((p) => p.text!.trim());
+
+    if (textParts.length > 0) {
+      finalTextFallback = textParts.join('\n');
+      onEvent({ type: 'thought', step, message: finalTextFallback });
+    }
+
+    const functionCalls = modelContent.parts
+      .filter((p) => p.functionCall)
+      .map((p) => p.functionCall!);
+
+    if (functionCalls.length === 0) {
+      // If model verified the render and wrote plain text without calling finish_and_deliver, nudge once so structured metadata is populated
+      if (runCtx.hasCompiled && runCtx.hasInspected && runCtx.hasRendered && step < maxSteps) {
+        contents.push({
+          role: 'user',
+          parts: [
+            {
+              text: 'Perfetto! Ora chiama lo strumento `finish_and_deliver` per registrare titolo, riepilogo, parametri dimensionali chiave e note di stampa strutturate.',
+            },
+          ],
+        });
+        continue;
+      }
+      break;
+    }
+
+    const responseParts: Part[] = [];
+    let shouldStop = false;
+
+    for (const call of functionCalls) {
+      const toolName = call.name || 'unknown_tool';
+      const callArgs = (call.args || {}) as Record<string, unknown>;
+      const t0 = Date.now();
+
+      onEvent({
+        type: 'tool_start',
+        step,
+        tool: toolName,
+        message: describeToolStart(toolName, callArgs),
+      });
+
+      const execRes = await executeAgentTool(toolName, callArgs, runCtx);
+      const durationMs = Date.now() - t0;
+
+      const traceItem: AgentToolTraceItem = {
+        id: `t_${step}_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        step,
+        tool: toolName,
+        ok: execRes.ok,
+        summary: execRes.summary,
+        durationMs,
+        renderUrl: execRes.renderUrl,
+      };
+      toolTrace.push(traceItem);
+
+      onEvent({
+        type: 'tool_result',
+        step,
+        tool: toolName,
+        ok: execRes.ok,
+        summary: execRes.summary,
+        durationMs,
+        renderUrl: execRes.renderUrl,
+      });
+
+      responseParts.push({
+        functionResponse: {
+          name: toolName,
+          id: call.id,
+          response: execRes.responsePayload,
+        },
+      });
+
+      // Inject 4-panel PNG directly into the user turn so Gemini Vision inspects its own work!
+      if (execRes.injectedImageBase64) {
+        responseParts.push({
+          inlineData: {
+            data: execRes.injectedImageBase64,
+            mimeType: 'image/png',
+          },
+        });
+        responseParts.push({
+          text: 'ISPEZIONE VISIVA OBBLIGATORIA SULLA SCHEDA A 4 VISTE QUI SOPRA: 1) Nel pannello 3 (Sezione Trasversale X-Z), CONTA UNA PER UNA tutte le scanalature/fori su OGNI parte da sinistra a destra e verifica che NON ci siano blocchi piatti, sporgenze indesiderate al centro (X=0) o canali mancanti! 2) Nel pannello 4 (Vista Laterale Y-Z), verifica che maniglie/sponde siano centrate e che ogni parte poggi su Z=0. 3) Nel pannello 2 (Pianta X-Y), verifica simmetria e quote. Se rilevi ANCHE UN SOLO DIFETTO, correggi subito con compile_build123d e ri-renderizza; se è perfetto al 100%, chiama finish_and_deliver.',
+        });
+      }
+
+      if (execRes.stopReason === 'clarification' && execRes.clarification) {
+        clarificationReq = execRes.clarification;
+        shouldStop = true;
+      } else if (execRes.stopReason === 'delivered' && execRes.delivery) {
+        finishedDelivery = execRes.delivery;
+        shouldStop = true;
+      }
+    }
+
+    contents.push({ role: 'user', parts: responseParts });
+
+    if (shouldStop) {
+      break;
+    }
+
+    // Gentle nudge on penultimate step so the agent finishes cleanly inside budget
+    if (step === maxSteps - 1 && runCtx.hasCompiled && runCtx.hasInspected && runCtx.hasRendered) {
+      contents.push({
+        role: 'user',
+        parts: [
+          {
+            text: 'Questo è l’ultimo passo disponibile: se la geometria verificata è corretta, chiama subito finish_and_deliver.',
+          },
+        ],
+      });
+    }
+  }
+
+  project.modelUsed = modelUsed;
+
+  if (clarificationReq) {
+    project.messages.push({
+      id: `a_${Date.now()}`,
+      role: 'assistant',
+      text: clarificationReq.question,
+      timestamp: Date.now(),
+      clarification: clarificationReq,
+      toolTrace,
+    });
+    saveProject(project);
+    onEvent({
+      type: 'clarification',
+      clarification: clarificationReq,
+      project,
+    });
+    return project;
+  }
+
+  // Persist new compiled version if build123d ran successfully during this turn
+  if (runCtx.hasCompiled && runCtx.latestCode && runCtx.latestParts.length > 0) {
+    project.currentVersion = nextVersion;
+    project.versions.push({
+      version: nextVersion,
+      createdAt: Date.now(),
+      code: runCtx.latestCode,
+      parts: runCtx.latestParts,
+      combinedStlUrl: runCtx.latestCombinedStlUrl,
+      combinedStepUrl: runCtx.latestCombinedStepUrl,
+      inspection: runCtx.latestInspection ?? null,
+      renderUrl: runCtx.latestRenderUrl,
+    });
+  }
+
+  if (finishedDelivery) {
+    project.title = finishedDelivery.title || project.title;
+    project.summary = finishedDelivery.summary;
+    project.parameters = finishedDelivery.parameters;
+    project.printNotes = finishedDelivery.printNotes;
+  }
+
+  const assistantSummary =
+    finishedDelivery?.summary ||
+    finalTextFallback ||
+    (runCtx.hasCompiled
+      ? `Modello CAD compilato (${runCtx.latestParts.map((p) => `${p.name}: ${p.widthMm}×${p.depthMm}×${p.heightMm} mm`).join(', ')}).`
+      : 'Elaborazione completata.');
+
+  project.messages.push({
+    id: `a_${Date.now()}`,
+    role: 'assistant',
+    text: assistantSummary,
+    timestamp: Date.now(),
+    toolTrace,
+    renderUrl: runCtx.latestRenderUrl,
+    version: runCtx.hasCompiled ? nextVersion : undefined,
+  });
+
+  saveProject(project);
+  onEvent({
+    type: 'done',
+    message: assistantSummary,
+    renderUrl: runCtx.latestRenderUrl,
+    project,
+  });
+
+  return project;
+}
+
+function describeToolStart(tool: string, args: Record<string, unknown>): string {
+  switch (tool) {
+    case 'ask_user_clarification':
+      return 'Preparazione domanda di chiarimento...';
+    case 'lookup_standard_engineering':
+      return `Consultazione standard meccanici (${String(args.query || 'tutti')})...`;
+    case 'compile_build123d':
+      return args.change_note
+        ? `Compilazione B-Rep build123d: ${String(args.change_note)}`
+        : 'Compilazione solido B-Rep (build123d / OpenCASCADE) + export STL & STEP...';
+    case 'inspect_printability_and_fit':
+      return 'Verifica watertight/manifold, sbalzi FDM e tolleranze accoppiamento...';
+    case 'render_inspection_sheet':
+      return args.part_name
+        ? `Rendering scheda 4 viste per ${String(args.part_name)}...`
+        : 'Rendering scheda ingegneristica a 4 viste (Iso, Pianta, Sezione XZ, Laterale)...';
+    case 'finish_and_deliver':
+      return 'Finalizzazione e consegna progetto verificato...';
+    default:
+      return `Esecuzione tool ${tool}...`;
+  }
+}

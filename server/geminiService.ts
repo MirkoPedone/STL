@@ -1,10 +1,10 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import jscadModule from '@jscad/modeling';
 
 const rawJscad = (jscadModule as unknown as { default?: typeof jscadModule }).default ?? jscadModule;
 
 export const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
-export const GEMINI_CAD_MODEL = process.env.GEMINI_CAD_MODEL?.trim() || 'gemini-2.5-pro';
+export const GEMINI_CAD_MODEL = process.env.GEMINI_CAD_MODEL?.trim() || 'gemini-3-flash-preview';
 
 export type CadQualityMode = 'precision' | 'fast';
 
@@ -227,7 +227,9 @@ function buildModel(jscad) {
        rotateX(Math.PI / 2, extrudeLinear({ height: length }, profile2d))
      );
      \`\`\`
-   - Per un coperchio con scanalature sul lato inferiore e maniglie sul lato superiore: costruisci la sezione 2D del coperchio con i cerchi sottratti sul bordo inferiore (\`center: [cx, 0]\`) — se la larghezza del coperchio ha gioco laterale (es. 286 mm rispetto a 288 mm), usa comunque lo stesso passo e centro delle scanalature (\`cx = -(grooveCount * pitch) / 2 + grooveRadius + i * pitch\`) così restano perfettamente allineate e il 2D \`subtract\` rifila automaticamente i bordi! Poi estrudi lungo la lunghezza, ruota con \`rotateX(Math.PI / 2, ...)\`, allinea a Z=0 e aggiungi le maniglie sulla faccia superiore con \`union(lidPlate, handle1, handle2)\` facendole compenetrare di 1 mm nella piastra.
+   - Per un coperchio con scanalature sul lato inferiore e maniglie sul lato superiore: costruisci la sezione 2D del coperchio con i cerchi sottratti sul bordo inferiore (\`center: [cx, 0]\`) — se la larghezza del coperchio ha gioco laterale (es. 286 mm rispetto a 288 mm), usa comunque lo stesso passo e centro delle scanalature (\`cx = -(grooveCount * pitch) / 2 + grooveRadius + i * pitch\`) così restano perfettamente allineate e il 2D \`subtract\` rifila automaticamente i bordi!
+   - **REGOLA CRITICA DI CENTRAGGIO DOPO \`rotateX(Math.PI / 2, extrudeLinear(...))\`**: \`extrudeLinear({ height: L })\` estrude da \`Z = 0\` a \`Z = +L\`, quindi dopo \`rotateX(Math.PI / 2)\` il solido si trova in \`Y ∈ [-L, 0]\` (NON centrato in \`Y = 0\`!). **CHIAMA SEMPRE \`const lidPlate = align({ modes: ['center', 'center', 'min'] }, rotateX(Math.PI / 2, extrudeLinear({ height: lidLength }, lidProfile)));\` PRIMA di posizionare maniglie, nervature o fori attorno a \`Y = 0\`!**
+   - **ALTEZZA ESATTA CON COMPENETRAZIONE MANIGLIE/BOSSOLI**: per una maniglia alta \`handleH\` (es. 20 mm) sopra una piastra spessa \`plateH\` (es. 22 mm) con 1 mm di compenetrazione dentro la piastra (mantenendo l'altezza totale esatta \`plateH + handleH = 42 mm\`!), usa \`size: [handleW, handleL, handleH + 1]\` centrata a \`z = plateH + handleH / 2 - 0.5\`. Per bordi leggermente smussati usa \`roundedCuboid({ size: [handleW, handleL, handleH + 1], roundRadius: 2, segments: 12 })\`!
 5. ATTENZIONE ALLE CONVENZIONI DI @jscad/modeling v2:
    - \`cuboid({ size: [x, y, z], center: [cx, cy, cz] })\`: centrato di default in \`[0, 0, 0]\`.
    - \`roundedCuboid({ size: [x, y, z], roundRadius: r, segments: 16 })\`: \`roundRadius\` DEVE essere strettamente minore di \`Math.min(x, y, z) / 2 - 0.1\`. Per piastre sottili preferisci \`extrudeLinear({ height: z }, roundedRectangle({ size: [x, y], roundRadius: r, segments: 24 }))\`.
@@ -490,12 +492,20 @@ function executeBuildModelServerSide(code: string): ExtractedNamedSolid[] {
   return extractNamedSolidsFromResult(rawResult);
 }
 
+interface ExpectedPartSpec {
+  name: string;
+  expectedXMm: number;
+  expectedYMm: number;
+  expectedZMm: number;
+}
+
 interface ValidationContext {
   description: string;
   measurements: Array<{ label: string; valueMm: number }>;
   refinementPrompt?: string;
   summaryDimensions?: string;
   parameters?: Array<{ name: string; label: string; valueMm: number }>;
+  expectedParts?: ExpectedPartSpec[];
 }
 
 const CURVED_OR_MACHINED_REGEX =
@@ -631,6 +641,33 @@ function validateJscadServerSide(code: string, ctx?: ValidationContext): CadVali
       if (actualMaxDim < maxDeclaredParam * 0.5 || actualMaxDim > maxDeclaredParam * 2.5) {
         issues.push(
           `Incoerenza tra parametri dichiarati (max ${maxDeclaredParam} mm) e bounding box reale generata (max ${actualMaxDim} mm: ${parts.map((p) => `${p.name}: ${p.widthMm}×${p.depthMm}×${p.heightMm} mm`).join('; ')}). Correggi la scala del codice in modo che corrisponda esattamente ai parametri in mm.`
+        );
+      }
+    }
+  }
+
+  // Per-part exact bounding box verification against Gemini's own declared expectedParts
+  if (ctx?.expectedParts && ctx.expectedParts.length > 0 && parts.length === ctx.expectedParts.length) {
+    for (let i = 0; i < parts.length; i++) {
+      const actual = parts[i];
+      const exp = ctx.expectedParts[i];
+      if (!exp) continue;
+      const expDims = [exp.expectedXMm, exp.expectedYMm, exp.expectedZMm];
+      if (!expDims.every((v) => Number.isFinite(v) && v > 0)) continue;
+
+      const withinTol = (a: number, b: number) => Math.abs(a - b) <= Math.max(2.5, b * 0.06);
+      const directMatch =
+        withinTol(actual.widthMm, exp.expectedXMm) &&
+        withinTol(actual.depthMm, exp.expectedYMm) &&
+        withinTol(actual.heightMm, exp.expectedZMm);
+      const swappedXYMatch =
+        withinTol(actual.widthMm, exp.expectedYMm) &&
+        withinTol(actual.depthMm, exp.expectedXMm) &&
+        withinTol(actual.heightMm, exp.expectedZMm);
+
+      if (!directMatch && !swappedXYMatch) {
+        issues.push(
+          `Discrepanza dimensionale sulla parte "${actual.name}": misurata ${actual.widthMm} × ${actual.depthMm} × ${actual.heightMm} mm contro i ${exp.expectedXMm} × ${exp.expectedYMm} × ${exp.expectedZMm} mm dichiarati! Se hai usato rotateX(Math.PI / 2, extrudeLinear(...)), ricorda di chiamare align({ modes: ['center', 'center', 'min'] }, plate) PRIMA di aggiungere maniglie, sponde o fori centrati su Y=0, e di estendere l'altezza delle maniglie di +1 mm per l'overlap anziché abbassarle.`
         );
       }
     }
@@ -865,6 +902,21 @@ const CAD_RESPONSE_SCHEMA = {
       description:
         'Piano geometrico compatto prima del codice: elenco delle parti (1 o più), orientamento assi (X, Y, Z), quote esatte in mm di ciascuna parte e strategia scelta (es. sezione 2D geom2 + extrudeLinear).',
     },
+    expectedParts: {
+      type: Type.ARRAY,
+      description:
+        'Dimensioni finali esatte (X, Y, Z in mm, incluse eventuali sponde o maniglie) di ciascuna parte restituita da buildModel(jscad), nello stesso ordine.',
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          name: { type: Type.STRING },
+          expectedXMm: { type: Type.NUMBER },
+          expectedYMm: { type: Type.NUMBER },
+          expectedZMm: { type: Type.NUMBER },
+        },
+        required: ['name', 'expectedXMm', 'expectedYMm', 'expectedZMm'],
+      },
+    },
     explanation: {
       type: Type.STRING,
       description:
@@ -893,7 +945,7 @@ const CAD_RESPONSE_SCHEMA = {
         'Codice JavaScript puro contenente esclusivamente function buildModel(jscad) { ... } senza blocchi markdown.',
     },
   },
-  required: ['designPlan', 'explanation', 'summaryDimensions', 'parameters', 'code'],
+  required: ['designPlan', 'expectedParts', 'explanation', 'summaryDimensions', 'parameters', 'code'],
 };
 
 async function callGeminiCadWithFallback(params: {
@@ -907,15 +959,20 @@ async function callGeminiCadWithFallback(params: {
   const candidates =
     params.qualityMode === 'fast'
       ? Array.from(new Set([GEMINI_MODEL, 'gemini-2.5-flash']))
-      : Array.from(new Set([GEMINI_CAD_MODEL, 'gemini-2.5-pro', GEMINI_MODEL, 'gemini-2.5-flash']));
+      : Array.from(
+          new Set([
+            GEMINI_CAD_MODEL,
+            'gemini-3-flash-preview',
+            'gemini-3.8-flash',
+            GEMINI_MODEL,
+            'gemini-2.5-flash',
+          ])
+        );
 
   let lastError: unknown = null;
 
   for (const modelName of candidates) {
     try {
-      const thinkingBudget =
-        params.qualityMode === 'fast' ? 4096 : /pro/i.test(modelName) ? 8192 : 8192;
-
       const config: Record<string, unknown> = {
         systemInstruction: params.systemInstruction,
         temperature: params.temperature,
@@ -923,9 +980,16 @@ async function callGeminiCadWithFallback(params: {
         responseSchema: params.responseSchema,
       };
 
-      // Gemini 2.5 models support explicit thinkingBudget
-      if (/gemini-2\.5/i.test(modelName)) {
-        config.thinkingConfig = { thinkingBudget };
+      // Enable structured reasoning budget/level according to Gemini generation
+      if (/gemini-3/i.test(modelName)) {
+        config.thinkingConfig = {
+          thinkingLevel:
+            params.qualityMode === 'fast' ? ThinkingLevel.LOW : ThinkingLevel.HIGH,
+        };
+      } else if (/gemini-2\.5/i.test(modelName)) {
+        config.thinkingConfig = {
+          thinkingBudget: params.qualityMode === 'fast' ? 4096 : 8192,
+        };
       }
 
       const response = await params.ai.models.generateContent({
@@ -958,6 +1022,7 @@ async function callGeminiCadWithFallback(params: {
 
 interface ParsedCadJson {
   designPlan?: string;
+  expectedParts?: ExpectedPartSpec[];
   explanation: string;
   summaryDimensions: string;
   parameters: Array<{ name: string; label: string; valueMm: number }>;
@@ -1038,6 +1103,7 @@ Restituisci JSON valido.`;
     refinementPrompt: payload.refinementPrompt,
     summaryDimensions: parsed.summaryDimensions,
     parameters: parsed.parameters,
+    expectedParts: parsed.expectedParts,
   };
 
   let validation = validateJscadServerSide(parsed.code, validationCtx);
@@ -1071,7 +1137,7 @@ CODICE PRECEDENTE DA CORREGGERE:
 ${parsed.code}
 \`\`\`
 
-Correggi TUTTI i problemi sopra elencati (verifica sezione 2D + extrudeLinear, assi dopo rotateX/Y/Z, quote esatte in mm, parti separate come array [{ name, solid }] appoggiate a Z=0, nessuna parte sospesa nel vuoto) e restituisci il JSON completo corretto.`;
+Correggi TUTTI i problemi sopra elencati (verifica sezione 2D + extrudeLinear, chiama align({ modes: ['center', 'center', 'min'] }, ...) subito dopo rotateX(Math.PI/2, extrudeLinear(...)) prima di aggiungere maniglie/fori, quote esatte in mm, parti separate come array [{ name, solid }] appoggiate a Z=0, nessuna parte sospesa nel vuoto) e restituisci il JSON completo corretto.`;
 
     const repairCall = await callGeminiCadWithFallback({
       ai,
@@ -1087,6 +1153,7 @@ Correggi TUTTI i problemi sopra elencati (verifica sezione 2D + extrudeLinear, a
     parsed.code = cleanJsCode(parsed.code);
     validationCtx.summaryDimensions = parsed.summaryDimensions;
     validationCtx.parameters = parsed.parameters;
+    validationCtx.expectedParts = parsed.expectedParts;
     validation = validateJscadServerSide(parsed.code, validationCtx);
   }
 

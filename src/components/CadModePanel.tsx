@@ -570,7 +570,7 @@ export const CadModePanel: React.FC<CadModePanelProps> = ({
                 onChange={() => setQualityMode('precision')}
               />
               <div>
-                <strong>Alta precisione ({apiStatus?.geminiCadModel || 'Gemini 2.5 Pro'})</strong>
+                <strong>Alta precisione ({apiStatus?.geminiCadModel || 'gemini-3-flash-preview'})</strong>
                 <span>Ragionamento geometrico esteso per scanalature, assiemi multi-parte e tolleranze.</span>
               </div>
             </label>
