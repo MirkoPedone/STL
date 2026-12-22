@@ -2,7 +2,10 @@ import React, { useEffect, useId, useRef, useState } from 'react';
 import type * as THREE from 'three';
 import {
   AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
   Code2,
+  Eye,
   Hammer,
   Plus,
   RefreshCw,
@@ -15,52 +18,76 @@ import type {
   CadChatTurn,
   CadMeasurement,
   CadParameter,
+  CadPartMetrics,
+  CadQualityMode,
   UploadedPhoto,
 } from '../types';
 import { PhotoDropzone } from './PhotoDropzone';
 import {
   generateMissingViewsApi,
   generateOrRefineCadApi,
+  visualCheckCadApi,
   type MissingViewAngle,
 } from '../lib/apiClient';
-import { executeJscadToGeometry } from '../lib/jscadRunner';
+import { executeJscadToParts } from '../lib/jscadRunner';
 import { loadCadSession, saveCadSession } from '../lib/storage';
 
 const QUICK_REFINEMENTS = [
   'Allarga tutti i fori di +1 mm',
   'Aumenta lo spessore delle pareti di 1.5 mm',
   'Aggiungi raccordi/smussi sui bordi esterni',
-  'Aggiungi una nervatura triangolare di rinforzo',
+  'Separa base e coperchio come due parti distinte su Z=0',
 ];
+
+function isStaleDefaultMeasurements(list?: CadMeasurement[]): boolean {
+  if (!Array.isArray(list) || list.length !== 3) return false;
+  return (
+    list[0]?.id === 'm1' &&
+    list[0]?.valueMm === '60' &&
+    list[1]?.id === 'm2' &&
+    list[1]?.valueMm === '35' &&
+    list[2]?.id === 'm3' &&
+    list[2]?.valueMm === '4'
+  );
+}
+
+export interface GeneratedCadPlateItem {
+  geometry: THREE.BufferGeometry;
+  name: string;
+  sourceLabel: string;
+  autoScaledNotice: boolean;
+}
 
 interface CadModePanelProps {
   apiStatus: ApiConfigStatus | null;
-  onModelGenerated: (
-    geometry: THREE.BufferGeometry,
-    name: string,
-    sourceLabel: string,
-    autoScaledNotice: boolean
-  ) => void;
+  onModelsGenerated: (
+    items: GeneratedCadPlateItem[],
+    hidePreviousIds?: string[]
+  ) => string[];
+  onCaptureSnapshot?: () => string | null;
 }
 
 export const CadModePanel: React.FC<CadModePanelProps> = ({
   apiStatus,
-  onModelGenerated,
+  onModelsGenerated,
+  onCaptureSnapshot,
 }) => {
   const [initialCadSession] = useState(() => loadCadSession());
   const [photos, setPhotos] = useState<UploadedPhoto[]>([]);
   const [description, setDescription] = useState<string>(initialCadSession?.description ?? '');
-  const [measurements, setMeasurements] = useState<CadMeasurement[]>(
-    initialCadSession?.measurements && initialCadSession.measurements.length > 0
-      ? initialCadSession.measurements
-      : [
-          { id: 'm1', label: 'Lunghezza totale', valueMm: '60' },
-          { id: 'm2', label: 'Larghezza', valueMm: '35' },
-          { id: 'm3', label: 'Spessore parete', valueMm: '4' },
-        ]
-  );
+  const [measurements, setMeasurements] = useState<CadMeasurement[]>(() => {
+    const saved = initialCadSession?.measurements;
+    if (!saved || saved.length === 0) return [];
+    // Clear legacy hardcoded 60/35/4 defaults if user hadn't generated anything with them
+    if (!initialCadSession?.currentCode && isStaleDefaultMeasurements(saved)) {
+      return [];
+    }
+    return saved;
+  });
+  const [qualityMode, setQualityMode] = useState<CadQualityMode>('precision');
 
   const [loading, setLoading] = useState(false);
+  const [visualChecking, setVisualChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [generatingViews, setGeneratingViews] = useState(false);
   const [generateViewsError, setGenerateViewsError] = useState<string | null>(null);
@@ -70,8 +97,17 @@ export const CadModePanel: React.FC<CadModePanelProps> = ({
   const [editableCode, setEditableCode] = useState<string>(initialCadSession?.currentCode ?? '');
   const [isEditingCode, setIsEditingCode] = useState<boolean>(false);
   const [parameters, setParameters] = useState<CadParameter[]>(initialCadSession?.parameters ?? []);
+  const [partsMetrics, setPartsMetrics] = useState<CadPartMetrics[]>([]);
+  const [validationWarnings, setValidationWarnings] = useState<string[]>([]);
+  const [lastModelUsed, setLastModelUsed] = useState<string | null>(null);
+  const [visualCheckSummary, setVisualCheckSummary] = useState<{
+    matchesSpec: boolean;
+    findings: string[];
+  } | null>(null);
   const [chatHistory, setChatHistory] = useState<CadChatTurn[]>(initialCadSession?.chatHistory ?? []);
   const [chatInput, setChatInput] = useState<string>('');
+
+  const lastPlateObjectIdsRef = useRef<string[]>([]);
 
   useEffect(() => {
     saveCadSession({
@@ -87,8 +123,12 @@ export const CadModePanel: React.FC<CadModePanelProps> = ({
   const lastCompositionEndRef = useRef<number | null>(null);
 
   const descId = useId();
+  const descHintId = useId();
   const chatInputId = useId();
   const codeRegionId = useId();
+  const qualityRadioName = useId();
+  const precisionRadioId = useId();
+  const fastRadioId = useId();
 
   const handleAddFiles = (newFiles: File[]) => {
     setPhotos((prev) => {
@@ -160,47 +200,89 @@ export const CadModePanel: React.FC<CadModePanelProps> = ({
   };
 
   const handleAddMeasurement = () => {
-    if (measurements.length >= 6) return;
+    if (measurements.length >= 8) return;
     setMeasurements((prev) => [
       ...prev,
-      { id: `m-${Date.now()}`, label: 'Diametro foro', valueMm: '5' },
+      { id: `m-${Date.now()}`, label: '', valueMm: '' },
     ]);
   };
 
   const handleRemoveMeasurement = (id: string) => {
-    if (measurements.length <= 1) return;
     setMeasurements((prev) => prev.filter((m) => m.id !== id));
   };
 
-  const compileAndShowCad = (code: string, summary: string) => {
-    const geom = executeJscadToGeometry(code);
-    const baseName = photos[0]?.name.replace(/\.[^.]+$/, '') || 'pezzo_tecnico_cad';
-    onModelGenerated(geom, baseName, `CAD Parametrico (${summary})`, false);
+  const compileAndShowCad = (
+    code: string,
+    summary: string,
+    replacePreviousOnPlate: boolean
+  ) => {
+    const compiledParts = executeJscadToParts(code);
+    const defaultSlug =
+      photos[0]?.name.replace(/\.[^.]+$/, '') || 'pezzo_tecnico_cad';
+
+    const items: GeneratedCadPlateItem[] = compiledParts.map((part, idx) => {
+      const partName =
+        compiledParts.length > 1
+          ? part.name || `${defaultSlug}_parte_${idx + 1}`
+          : part.name && part.name !== 'Modello'
+          ? part.name
+          : defaultSlug;
+      return {
+        geometry: part.geometry,
+        name: partName,
+        sourceLabel:
+          compiledParts.length > 1
+            ? `CAD Parte ${idx + 1}/${compiledParts.length} (${summary})`
+            : `CAD Parametrico (${summary})`,
+        autoScaledNotice: false,
+      };
+    });
+
+    const createdIds = onModelsGenerated(
+      items,
+      replacePreviousOnPlate ? lastPlateObjectIdsRef.current : undefined
+    );
+    lastPlateObjectIdsRef.current = createdIds;
   };
+
+  const getValidMeasurements = () =>
+    measurements.filter(
+      (m) => m.label.trim() && Number(m.valueMm.replace(',', '.')) > 0
+    );
+
+  const canGenerate = photos.length > 0 || description.trim().length > 0;
 
   const handleInitialGenerate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (photos.length === 0 || loading) return;
+    if (!canGenerate || loading || visualChecking) {
+      if (!canGenerate) {
+        setError('Inserisci una descrizione tecnica con le quote oppure carica almeno una foto/disegno.');
+      }
+      return;
+    }
 
     setLoading(true);
     setError(null);
+    setVisualCheckSummary(null);
 
     try {
-      const validMeasures = measurements.filter(
-        (m) => m.label.trim() && Number(m.valueMm.replace(',', '.')) > 0
-      );
+      const validMeasures = getValidMeasurements();
 
       const res = await generateOrRefineCadApi({
         files: photos.map((p) => p.file),
         description,
         measurements: validMeasures,
         history: [],
+        qualityMode,
       });
 
-      compileAndShowCad(res.code, res.summaryDimensions);
+      compileAndShowCad(res.code, res.summaryDimensions, true);
       setCurrentCode(res.code);
       setEditableCode(res.code);
       setParameters(res.parameters || []);
+      setPartsMetrics(res.partsMetrics || []);
+      setValidationWarnings(res.validationWarnings || []);
+      setLastModelUsed(res.modelUsed || null);
       setChatHistory([
         {
           id: `turn-${Date.now()}`,
@@ -220,7 +302,7 @@ export const CadModePanel: React.FC<CadModePanelProps> = ({
 
   const submitRefinement = async (promptText: string) => {
     const trimmed = promptText.trim();
-    if (!trimmed || !currentCode || loading) return;
+    if (!trimmed || !currentCode || loading || visualChecking) return;
 
     const userTurn: CadChatTurn = {
       id: `u-${Date.now()}`,
@@ -233,11 +315,10 @@ export const CadModePanel: React.FC<CadModePanelProps> = ({
     setChatInput('');
     setLoading(true);
     setError(null);
+    setVisualCheckSummary(null);
 
     try {
-      const validMeasures = measurements.filter(
-        (m) => m.label.trim() && Number(m.valueMm.replace(',', '.')) > 0
-      );
+      const validMeasures = getValidMeasurements();
 
       const res = await generateOrRefineCadApi({
         files: photos.map((p) => p.file),
@@ -249,12 +330,16 @@ export const CadModePanel: React.FC<CadModePanelProps> = ({
         })),
         currentCode,
         refinementPrompt: trimmed,
+        qualityMode,
       });
 
-      compileAndShowCad(res.code, res.summaryDimensions);
+      compileAndShowCad(res.code, res.summaryDimensions, true);
       setCurrentCode(res.code);
       setEditableCode(res.code);
       setParameters(res.parameters || []);
+      setPartsMetrics(res.partsMetrics || []);
+      setValidationWarnings(res.validationWarnings || []);
+      setLastModelUsed(res.modelUsed || null);
 
       setChatHistory((prev) => [
         ...prev,
@@ -285,6 +370,62 @@ export const CadModePanel: React.FC<CadModePanelProps> = ({
     }
   };
 
+  const handleVisualCheck = async () => {
+    if (!currentCode || !onCaptureSnapshot || loading || visualChecking) return;
+    const snapshot = onCaptureSnapshot();
+    if (!snapshot) {
+      setError('Impossibile catturare lo screenshot dal Viewer 3D.');
+      return;
+    }
+
+    setVisualChecking(true);
+    setError(null);
+
+    try {
+      const res = await visualCheckCadApi({
+        snapshotBase64: snapshot,
+        files: photos.map((p) => p.file),
+        description,
+        measurements: getValidMeasurements(),
+        currentCode,
+        qualityMode,
+      });
+
+      setVisualCheckSummary({
+        matchesSpec: res.matchesSpec,
+        findings: res.visualFindings || [],
+      });
+      setLastModelUsed(res.modelUsed || lastModelUsed);
+      setPartsMetrics(res.partsMetrics || partsMetrics);
+      setValidationWarnings(res.validationWarnings || []);
+
+      if (!res.matchesSpec && res.code && res.code !== currentCode) {
+        compileAndShowCad(res.code, res.summaryDimensions, true);
+        setCurrentCode(res.code);
+        setEditableCode(res.code);
+        if (res.parameters?.length) setParameters(res.parameters);
+      }
+
+      setChatHistory((prev) => [
+        ...prev,
+        {
+          id: `vis-${Date.now()}`,
+          role: 'assistant',
+          message: res.matchesSpec
+            ? `Verifica visiva superata: ${res.explanation}`
+            : `Verifica visiva — correzione automatica applicata: ${res.explanation}`,
+          summaryDimensions: res.summaryDimensions,
+          code: res.code || currentCode,
+          timestamp: Date.now(),
+        },
+      ]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Errore durante la verifica visiva 3D.');
+    } finally {
+      setVisualChecking(false);
+    }
+  };
+
   const handleChatSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     submitRefinement(chatInput);
@@ -293,7 +434,7 @@ export const CadModePanel: React.FC<CadModePanelProps> = ({
   const handleManualRecompile = () => {
     setError(null);
     try {
-      compileAndShowCad(editableCode, 'Modifica manuale codice');
+      compileAndShowCad(editableCode, 'Modifica manuale codice', true);
       setCurrentCode(editableCode);
       setIsEditingCode(false);
     } catch (err) {
@@ -311,18 +452,37 @@ export const CadModePanel: React.FC<CadModePanelProps> = ({
         <div className="inline-callout callout-warning" role="status">
           <AlertCircle size={15} aria-hidden="true" />
           <span>
-            Configura <code>GEMINI_API_KEY</code> nel file <code>.env</code> per abilitare la generazione CAD parametrica da foto.
+            Configura <code>GEMINI_API_KEY</code> nel file <code>.env</code> o in &ldquo;Chiavi API&rdquo; per abilitare la generazione CAD parametrica.
           </span>
         </div>
       )}
 
-      {/* Initial Photo + Real Measurements Form */}
+      {/* Initial Specification + Optional Photos + Optional Extra Measurements Form */}
       <form className="panel-form" onSubmit={handleInitialGenerate} aria-label="Configurazione Pezzo Tecnico CAD">
+        <div className="panel-block">
+          <label htmlFor={descId} className="field-label">
+            1. Specifica tecnica e dimensioni (anche multi-parte)
+          </label>
+          <span id={descHintId} className="field-hint">
+            Descrivi forma, quote esatte in mm, scanalature/fori ed eventuali parti separate (es. Base + Coperchio). Genera una sola variante per volta.
+          </span>
+          <textarea
+            id={descId}
+            name="description"
+            className="cad-description-textarea"
+            aria-describedby={descHintId}
+            rows={5}
+            placeholder="Es. Base 300 × 288 × 22 mm con 12 scanalature semicircolari R=12 mm e due sponde laterali alte 34 mm; Coperchio separato 150 × 286 × 22 mm con 12 scanalature speculari e 2 maniglie superiori..."
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+          />
+        </div>
+
         <PhotoDropzone
           photos={photos}
           maxPhotos={3}
-          label="1. Foto del pezzo tecnico (1–3 viste)"
-          hint="Carica da 1 a 3 foto di una staffa, supporto, boccola, adattatore o gancio da ricostruire."
+          label="2. Disegno tecnico o foto di riferimento (opzionale, 0–3)"
+          hint="Opzionale se le quote sono già nel testo. Carica solo immagini coerenti con la specifica (es. la tavola tecnica quotata)."
           showViewRoles={photos.length > 1}
           onAddFiles={handleAddFiles}
           onRemovePhoto={handleRemovePhoto}
@@ -338,26 +498,13 @@ export const CadModePanel: React.FC<CadModePanelProps> = ({
           generateViewsNotice={generateViewsNotice}
         />
 
-        <div className="panel-block">
-          <label htmlFor={descId} className="field-label">
-            2. Descrizione funzionale del pezzo
-          </label>
-          <span className="field-hint">
-            Indica forma, funzione, presenza di fori passanti/svasati, fessure o raccordi.
-          </span>
-          <textarea
-            id={descId}
-            rows={2}
-            placeholder="Es. Staffa a L con base 60x35 mm, spessore 4 mm, 2 fori passanti M5 sulla base e asola centrale sul lato verticale..."
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-          />
-        </div>
-
         <fieldset className="panel-block measurements-fieldset">
+          <legend className="field-label">3. Quote chiave aggiuntive (opzionali, mm)</legend>
           <div className="block-header-row">
-            <legend className="field-label">3. Quote reali di riferimento (mm)</legend>
-            {measurements.length < 6 && (
+            <span className="field-hint">
+              Lascia vuoto se tutte le misure sono già nel testo sopra: evita conflitti con quote finte!
+            </span>
+            {measurements.length < 8 && (
               <button
                 type="button"
                 className="btn-secondary btn-sm"
@@ -368,60 +515,93 @@ export const CadModePanel: React.FC<CadModePanelProps> = ({
               </button>
             )}
           </div>
-          <span className="field-hint">
-            Inserisci 1–3 misure chiave rilevate col calibro o righello: il solido verrà costruito in scala reale 1:1.
-          </span>
 
-          <div className="measurements-list">
-            {measurements.map((m, index) => (
-              <div key={m.id} className="measurement-row">
-                <input
-                  type="text"
-                  aria-label={`Nome quota ${index + 1}`}
-                  placeholder="Es. Interasse fori"
-                  value={m.label}
-                  onChange={(e) => handleMeasurementChange(m.id, 'label', e.target.value)}
-                  required
-                />
-                <div className="input-with-unit">
+          {measurements.length > 0 && (
+            <div className="measurements-list">
+              {measurements.map((m, index) => (
+                <div key={m.id} className="measurement-row">
                   <input
-                    type="number"
-                    step="0.1"
-                    min="0.2"
-                    max="2000"
-                    aria-label={`Valore in mm per ${m.label || `quota ${index + 1}`}`}
-                    value={m.valueMm}
-                    onChange={(e) => handleMeasurementChange(m.id, 'valueMm', e.target.value)}
-                    required
+                    type="text"
+                    name={`measure_label_${index}`}
+                    aria-label={`Nome quota ${index + 1}`}
+                    placeholder="Es. Lunghezza totale"
+                    value={m.label}
+                    onChange={(e) => handleMeasurementChange(m.id, 'label', e.target.value)}
                   />
-                  <span className="unit-suffix">mm</span>
-                </div>
-                {measurements.length > 1 && (
+                  <div className="input-with-unit">
+                    <input
+                      type="number"
+                      name={`measure_val_${index}`}
+                      inputMode="decimal"
+                      step="0.1"
+                      min="0.1"
+                      max="2000"
+                      aria-label={`Valore in mm per ${m.label || `quota ${index + 1}`}`}
+                      placeholder="mm"
+                      value={m.valueMm}
+                      onChange={(e) => handleMeasurementChange(m.id, 'valueMm', e.target.value)}
+                    />
+                    <span className="unit-suffix">mm</span>
+                  </div>
                   <button
                     type="button"
                     className="btn-icon-subtle"
-                    aria-label={`Rimuovi quota ${m.label}`}
+                    aria-label={`Rimuovi quota ${m.label || index + 1}`}
                     onClick={() => handleRemoveMeasurement(m.id)}
                   >
                     <Trash2 size={14} aria-hidden="true" />
                   </button>
-                )}
+                </div>
+              ))}
+            </div>
+          )}
+        </fieldset>
+
+        <fieldset className="panel-block cad-quality-fieldset">
+          <legend className="field-label">4. Motore di generazione CAD</legend>
+          <div className="cad-quality-options">
+            <label htmlFor={precisionRadioId} className={`cad-quality-option ${qualityMode === 'precision' ? 'selected' : ''}`}>
+              <input
+                id={precisionRadioId}
+                type="radio"
+                name={qualityRadioName}
+                value="precision"
+                checked={qualityMode === 'precision'}
+                onChange={() => setQualityMode('precision')}
+              />
+              <div>
+                <strong>Alta precisione ({apiStatus?.geminiCadModel || 'Gemini 2.5 Pro'})</strong>
+                <span>Ragionamento geometrico esteso per scanalature, assiemi multi-parte e tolleranze.</span>
               </div>
-            ))}
+            </label>
+            <label htmlFor={fastRadioId} className={`cad-quality-option ${qualityMode === 'fast' ? 'selected' : ''}`}>
+              <input
+                id={fastRadioId}
+                type="radio"
+                name={qualityRadioName}
+                value="fast"
+                checked={qualityMode === 'fast'}
+                onChange={() => setQualityMode('fast')}
+              />
+              <div>
+                <strong>Veloce ({apiStatus?.geminiModel || 'Gemini 2.5 Flash'} + Thinking)</strong>
+                <span>Più rapido per staffe semplici e iterazioni leggere.</span>
+              </div>
+            </label>
           </div>
         </fieldset>
 
         <button
           type="submit"
           className="btn-primary btn-generate-full"
-          disabled={photos.length === 0 || loading}
+          disabled={loading || visualChecking || !canGenerate}
         >
           <Hammer size={16} aria-hidden="true" />
           <span>
             {loading && !currentCode
-              ? 'Analisi quote e generazione solido CSG...'
+              ? 'Progettazione CAD, validazione e compilazione...'
               : currentCode
-              ? 'Rigenera da zero dalle foto'
+              ? 'Rigenera da zero dalla specifica'
               : 'Genera Solido CAD in Scala Reale'}
           </span>
         </button>
@@ -431,6 +611,87 @@ export const CadModePanel: React.FC<CadModePanelProps> = ({
         <div className="inline-callout callout-error" role="alert">
           <AlertCircle size={16} aria-hidden="true" />
           <span>{error}</span>
+        </div>
+      )}
+
+      {/* Real Measured Geometry Summary & Validation Warnings */}
+      {partsMetrics.length > 0 && (
+        <div className="panel-block cad-metrics-card" role="status" aria-live="polite">
+          <div className="block-header-row">
+            <span className="field-label">
+              Misure reali verificate ({partsMetrics.length}{' '}
+              {partsMetrics.length === 1 ? 'parte' : 'parti separate'})
+            </span>
+            {lastModelUsed && <span className="mono-val">{lastModelUsed}</span>}
+          </div>
+          <div className="cad-parts-metrics-list">
+            {partsMetrics.map((p, idx) => (
+              <div key={`${p.name}-${idx}`} className="cad-part-metric-row">
+                <strong>{p.name}</strong>
+                <span className="mono-val">
+                  {p.widthMm} × {p.depthMm} × {p.heightMm} mm
+                </span>
+                <span className="cad-part-metric-sub">
+                  {p.triangles.toLocaleString('it-IT')} tri · {p.volumeCm3} cm³
+                </span>
+              </div>
+            ))}
+          </div>
+
+          {validationWarnings.length > 0 && (
+            <div className="inline-callout callout-warning">
+              <AlertTriangle size={15} aria-hidden="true" />
+              <div>
+                {validationWarnings.map((w, i) => (
+                  <div key={i}>{w}</div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {onCaptureSnapshot && currentCode && (
+            <button
+              type="button"
+              className="btn-secondary btn-visual-check"
+              disabled={loading || visualChecking}
+              onClick={handleVisualCheck}
+            >
+              <Eye size={15} aria-hidden="true" />
+              <span>
+                {visualChecking
+                  ? 'Ispezione visiva 3D con Gemini in corso...'
+                  : 'Verifica visiva 3D e auto-correggi con Gemini'}
+              </span>
+            </button>
+          )}
+
+          {visualCheckSummary && (
+            <div
+              className={`inline-callout ${
+                visualCheckSummary.matchesSpec ? 'callout-success' : 'callout-warning'
+              }`}
+            >
+              {visualCheckSummary.matchesSpec ? (
+                <CheckCircle2 size={15} aria-hidden="true" />
+              ) : (
+                <AlertTriangle size={15} aria-hidden="true" />
+              )}
+              <div>
+                <strong>
+                  {visualCheckSummary.matchesSpec
+                    ? 'Verifica visiva OK'
+                    : 'Difetti rilevati e corretti automaticamente'}
+                </strong>
+                {visualCheckSummary.findings.length > 0 && (
+                  <ul className="visual-findings-list">
+                    {visualCheckSummary.findings.map((f, i) => (
+                      <li key={i}>{f}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -451,7 +712,9 @@ export const CadModePanel: React.FC<CadModePanelProps> = ({
           <div className="cad-chat-card">
             <div className="block-header-row">
               <h3 className="sub-heading">Rifinitura iterativa del pezzo</h3>
-              {loading && <span className="badge-working">Aggiornamento CSG...</span>}
+              {(loading || visualChecking) && (
+                <span className="badge-working">Aggiornamento CSG...</span>
+              )}
             </div>
 
             <div className="chat-messages-list" role="log" aria-live="polite">
@@ -473,7 +736,11 @@ export const CadModePanel: React.FC<CadModePanelProps> = ({
                       className="btn-restore-version"
                       onClick={() => {
                         try {
-                          compileAndShowCad(turn.code!, turn.summaryDimensions || 'Versione ripristinata');
+                          compileAndShowCad(
+                            turn.code!,
+                            turn.summaryDimensions || 'Versione ripristinata',
+                            true
+                          );
                           setCurrentCode(turn.code!);
                           setEditableCode(turn.code!);
                         } catch {
@@ -494,7 +761,7 @@ export const CadModePanel: React.FC<CadModePanelProps> = ({
                   key={suggestion}
                   type="button"
                   className="chip-btn"
-                  disabled={loading}
+                  disabled={loading || visualChecking}
                   onClick={() => submitRefinement(suggestion)}
                 >
                   {suggestion}
@@ -508,8 +775,9 @@ export const CadModePanel: React.FC<CadModePanelProps> = ({
               </label>
               <textarea
                 id={chatInputId}
+                name="refinementPrompt"
                 rows={2}
-                placeholder='Es. "Allarga il foro centrale di 2 mm" oppure "Aumenta lo spessore a 5 mm" (Invio per inviare)'
+                placeholder='Es. "Allarga il foro centrale di 2 mm" oppure "Aumenta il gioco laterale del coperchio a 1.5 mm" (Invio per inviare)'
                 value={chatInput}
                 onChange={(e) => setChatInput(e.target.value)}
                 onCompositionEnd={(e) => {
@@ -531,12 +799,12 @@ export const CadModePanel: React.FC<CadModePanelProps> = ({
                     chatFormRef.current?.requestSubmit();
                   }
                 }}
-                disabled={loading}
+                disabled={loading || visualChecking}
               />
               <button
                 type="submit"
                 className="btn-primary btn-send-chat"
-                disabled={loading || !chatInput.trim()}
+                disabled={loading || visualChecking || !chatInput.trim()}
                 aria-label="Applica modifica CAD"
               >
                 <Send size={15} aria-hidden="true" />

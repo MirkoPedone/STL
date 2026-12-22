@@ -85,11 +85,43 @@ export interface CadChatTurn {
   isError?: boolean;
 }
 
+export type CadQualityMode = 'precision' | 'fast';
+
+export interface CadPartMetrics {
+  name: string;
+  triangles: number;
+  widthMm: number;
+  depthMm: number;
+  heightMm: number;
+  minZ: number;
+  maxZ: number;
+  volumeCm3: number;
+  shellCount: number;
+  floatingShells: number;
+}
+
 export interface CadGenerationResponse {
+  designPlan?: string;
   explanation: string;
   summaryDimensions: string;
   parameters: CadParameter[];
   code: string;
+  modelUsed?: string;
+  repairAttempts?: number;
+  partsMetrics?: CadPartMetrics[];
+  validationWarnings?: string[];
+}
+
+export interface CadVisualCheckResponse {
+  matchesSpec: boolean;
+  visualFindings: string[];
+  explanation: string;
+  summaryDimensions: string;
+  parameters: CadParameter[];
+  code: string;
+  modelUsed?: string;
+  partsMetrics?: CadPartMetrics[];
+  validationWarnings?: string[];
 }
 
 export interface BoundingBoxMm {
@@ -114,6 +146,7 @@ export interface ApiConfigStatus {
   hasGeminiKey: boolean;
   hasHfToken: boolean;
   geminiModel: string;
+  geminiCadModel?: string;
 }
 
 export interface PlateObject {

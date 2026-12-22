@@ -56,11 +56,8 @@ export const CadScreen: React.FC<CadScreenProps> = ({
   const [photos, setPhotos] = useState<MobilePhoto[]>([]);
   const [cameraOpen, setCameraOpen] = useState(false);
   const [description, setDescription] = useState('');
-  const [measurements, setMeasurements] = useState<CadMeasurement[]>([
-    { id: 'm1', label: 'Lunghezza totale', valueMm: '60' },
-    { id: 'm2', label: 'Larghezza', valueMm: '35' },
-    { id: 'm3', label: 'Spessore parete', valueMm: '4' },
-  ]);
+  const [measurements, setMeasurements] = useState<CadMeasurement[]>([]);
+  const [qualityMode, setQualityMode] = useState<'precision' | 'fast'>('precision');
 
   const [generatingViews, setGeneratingViews] = useState(false);
   const [viewsNotice, setViewsNotice] = useState<string | null>(null);
@@ -109,16 +106,16 @@ export const CadScreen: React.FC<CadScreenProps> = ({
   };
 
   const handleAddMeasurement = () => {
-    if (measurements.length >= 6) return;
+    if (measurements.length >= 8) return;
     hapticTap();
     setMeasurements((prev) => [
       ...prev,
-      { id: `m_${Date.now()}`, label: 'Diametro foro', valueMm: '5' },
+      { id: `m_${Date.now()}`, label: '', valueMm: '' },
     ]);
   };
 
   const runCadRequest = async (refinementPrompt?: string) => {
-    if ((!currentCode && photos.length === 0) || loading) return;
+    if ((!currentCode && photos.length === 0 && !description.trim()) || loading) return;
     setLoading(true);
     setError(null);
 
@@ -150,6 +147,7 @@ export const CadScreen: React.FC<CadScreenProps> = ({
         history: nextHistory.map((t) => ({ role: t.role, message: t.message })),
         currentCode: refinementPrompt ? currentCode : undefined,
         refinementPrompt,
+        qualityMode,
       });
 
       setCurrentCode(res.code);
@@ -163,6 +161,27 @@ export const CadScreen: React.FC<CadScreenProps> = ({
           timestamp: Date.now(),
         },
       ]);
+
+      if (res.stlParts && res.stlParts.length > 1) {
+        for (const part of res.stlParts) {
+          const savedPart = await downloadRemoteModelToDisk({
+            fullUrl: `${settings.serverUrl}${part.stlDownloadUrl}`,
+            fileName: part.stlFileName || part.name,
+            format: 'stl',
+            sourceLabel: `CAD · ${part.name} (${res.summaryDimensions})`,
+            dimensionsMm: {
+              x: part.stlStats.widthMm,
+              y: part.stlStats.depthMm,
+              z: part.stlStats.heightMm,
+            },
+            triangles: part.stlStats.triangles,
+            volumeCm3: part.stlStats.volumeCm3,
+          });
+          onModelCreated(savedPart);
+        }
+        hapticSuccess();
+        return;
+      }
 
       if (!res.stlDownloadUrl) {
         throw new Error('Il server non ha restituito lo STL compilato. Riavvia il backend aggiornato.');
@@ -225,13 +244,13 @@ export const CadScreen: React.FC<CadScreenProps> = ({
           </Text>
         </View>
 
-        {/* 1. Photos */}
+        {/* 1. Photos (optional) */}
         <GlassCard>
           <PhotoCarouselStrip
             photos={photos}
             maxPhotos={3}
-            title="1. Foto del pezzo (1–3 viste)"
-            subtitle="Fotografa il pezzo reale o uno schizzo quotato; Gemini può generare anche le viste mancanti."
+            title="1. Disegno tecnico o foto (opzionale, 0–3)"
+            subtitle="Opzionale se le misure sono già nel testo. Carica solo viste coerenti col progetto."
             onAddPhotos={handleAddPhotos}
             onRemovePhoto={(id) => setPhotos((p) => p.filter((x) => x.id !== id))}
             onOpenCamera={() => setCameraOpen(true)}
@@ -245,23 +264,23 @@ export const CadScreen: React.FC<CadScreenProps> = ({
 
         {/* 2. Description */}
         <GlassCard>
-          <Text style={styles.cardTitle}>2. Descrizione funzionale</Text>
+          <Text style={styles.cardTitle}>2. Specifica tecnica e dimensioni</Text>
           <TextInput
             style={styles.textArea}
             multiline
-            numberOfLines={3}
+            numberOfLines={4}
             value={description}
             onChangeText={setDescription}
-            placeholder="Es. Staffa a L con 2 fori passanti M5 sulla base e bordo arrotondato..."
+            placeholder="Es. Base 300x288x22 mm con 12 scanalature R=12 mm e coperchio separato..."
             placeholderTextColor={Colors.textMuted}
           />
         </GlassCard>
 
-        {/* 3. Measurements in mm */}
+        {/* 3. Measurements in mm (optional) */}
         <GlassCard>
           <View style={styles.rowBetween}>
-            <Text style={styles.cardTitle}>3. Quote reali (mm)</Text>
-            {measurements.length < 6 && (
+            <Text style={styles.cardTitle}>3. Quote aggiuntive (opzionali, mm)</Text>
+            {measurements.length < 8 && (
               <PressButton
                 label="Quota"
                 icon="add"
@@ -288,24 +307,47 @@ export const CadScreen: React.FC<CadScreenProps> = ({
                     keyboardType="decimal-pad"
                     value={m.valueMm}
                     onChangeText={(t) => handleUpdateMeasurement(m.id, 'valueMm', t)}
-                    placeholder="0"
+                    placeholder="mm"
                     placeholderTextColor={Colors.textMuted}
                   />
                   <Text style={styles.mmUnit}>mm</Text>
                 </View>
-                {measurements.length > 1 && (
-                  <Pressable
-                    onPress={() => {
-                      hapticTap();
-                      setMeasurements((prev) => prev.filter((x) => x.id !== m.id));
-                    }}
-                    style={styles.delIconBtn}
-                  >
-                    <Ionicons name="trash-outline" size={16} color={Colors.textSecondary} />
-                  </Pressable>
-                )}
+                <Pressable
+                  onPress={() => {
+                    hapticTap();
+                    setMeasurements((prev) => prev.filter((x) => x.id !== m.id));
+                  }}
+                  style={styles.delIconBtn}
+                >
+                  <Ionicons name="trash-outline" size={16} color={Colors.textSecondary} />
+                </Pressable>
               </View>
             ))}
+          </View>
+        </GlassCard>
+
+        {/* 4. Quality Mode */}
+        <GlassCard>
+          <Text style={styles.cardTitle}>4. Motore CAD</Text>
+          <View style={styles.rowBetween}>
+            <PressButton
+              label="Alta precisione (Pro)"
+              variant={qualityMode === 'precision' ? 'primary' : 'ghost'}
+              compact
+              onPress={() => {
+                hapticSelection();
+                setQualityMode('precision');
+              }}
+            />
+            <PressButton
+              label="Veloce (Flash)"
+              variant={qualityMode === 'fast' ? 'primary' : 'ghost'}
+              compact
+              onPress={() => {
+                hapticSelection();
+                setQualityMode('fast');
+              }}
+            />
           </View>
         </GlassCard>
 
@@ -321,7 +363,7 @@ export const CadScreen: React.FC<CadScreenProps> = ({
           icon="construct"
           variant="primary"
           loading={loading}
-          disabled={photos.length === 0 || !hasGemini}
+          disabled={(photos.length === 0 && !description.trim()) || !hasGemini}
           onPress={() => runCadRequest()}
         />
 

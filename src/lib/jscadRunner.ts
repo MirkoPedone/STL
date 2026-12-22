@@ -67,26 +67,73 @@ function createSafeJscad() {
   };
 }
 
-export function executeJscadToGeometry(code: string): THREE.BufferGeometry {
-  const cleanCode = code
-    .replace(/^```(?:javascript|js|ts)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
+interface ExtractedSolid {
+  name: string;
+  solid: unknown;
+}
 
-  const safeJscad = createSafeJscad();
+function isGeom3Like(val: unknown): boolean {
+  if (!val || typeof val !== 'object') return false;
+  try {
+    const polys = rawJscad.geometries.geom3.toPolygons(val as never);
+    return Array.isArray(polys);
+  } catch {
+    return false;
+  }
+}
 
-  const runner = new Function(
-    'jscad',
-    `"use strict";\n${cleanCode}\n; if (typeof buildModel !== "function") { throw new Error("Il codice deve definire function buildModel(jscad) { ... }"); } return buildModel(jscad);`
-  );
+function sanitizePartName(raw: string, fallbackIdx: number): string {
+  const cleaned = raw
+    .trim()
+    .replace(/[^\p{L}\p{N}_-]+/gu, '_')
+    .replace(/^_+|_+$/g, '');
+  return cleaned || `Parte_${fallbackIdx + 1}`;
+}
 
-  const rawResult = runner(safeJscad);
-  if (!rawResult) {
-    throw new Error('buildModel(jscad) non ha restituito alcun solido.');
+function extractSolids(rawResult: unknown): ExtractedSolid[] {
+  if (!rawResult) return [];
+
+  if (
+    typeof rawResult === 'object' &&
+    !Array.isArray(rawResult) &&
+    'parts' in (rawResult as Record<string, unknown>) &&
+    Array.isArray((rawResult as Record<string, unknown>).parts)
+  ) {
+    return extractSolids((rawResult as Record<string, unknown>).parts);
   }
 
-  const solid = Array.isArray(rawResult) ? rawJscad.booleans.union(...rawResult) : rawResult;
-  const polygons = rawJscad.geometries.geom3.toPolygons(solid) as Array<{
+  if (Array.isArray(rawResult)) {
+    const parts: ExtractedSolid[] = [];
+    for (let i = 0; i < rawResult.length; i++) {
+      const item = rawResult[i];
+      if (!item) continue;
+      if (typeof item === 'object' && 'solid' in (item as Record<string, unknown>)) {
+        const obj = item as { name?: string; solid: unknown };
+        if (isGeom3Like(obj.solid)) {
+          parts.push({
+            name: sanitizePartName(String(obj.name || `Parte_${i + 1}`), i),
+            solid: obj.solid,
+          });
+        }
+      } else if (isGeom3Like(item)) {
+        parts.push({
+          name: `Parte_${i + 1}`,
+          solid: item,
+        });
+      }
+    }
+    return parts;
+  }
+
+  if (isGeom3Like(rawResult)) {
+    return [{ name: '', solid: rawResult }];
+  }
+
+  return [];
+}
+
+function solidToBufferGeometry(solid: unknown): THREE.BufferGeometry {
+  const polygons = rawJscad.geometries.geom3.toPolygons(solid as never) as Array<{
     vertices: Array<[number, number, number]>;
   }>;
 
@@ -142,4 +189,73 @@ export function executeJscadToGeometry(code: string): THREE.BufferGeometry {
   geometry.computeBoundingSphere();
 
   return geometry;
+}
+
+export interface CompiledCadPart {
+  name: string;
+  geometry: THREE.BufferGeometry;
+}
+
+/**
+ * Executes @jscad/modeling v2 code and returns 1 or more named parts.
+ * Each part rests cleanly on Z=0; when multiple parts are returned, they are arranged
+ * side-by-side along the Y axis with 15 mm clearance so they never overlap on the plate.
+ */
+export function executeJscadToParts(code: string): CompiledCadPart[] {
+  const cleanCode = code
+    .replace(/^```(?:javascript|js|ts)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  const safeJscad = createSafeJscad();
+
+  const runner = new Function(
+    'jscad',
+    `"use strict";\n${cleanCode}\n; if (typeof buildModel !== "function") { throw new Error("Il codice deve definire function buildModel(jscad) { ... }"); } return buildModel(jscad);`
+  );
+
+  const rawResult = runner(safeJscad);
+  const extracted = extractSolids(rawResult);
+  if (extracted.length === 0) {
+    throw new Error('buildModel(jscad) non ha restituito alcun solido geom3 valido.');
+  }
+
+  const compiled = extracted.map((item) => {
+    const geometry = solidToBufferGeometry(item.solid);
+    geometry.computeBoundingBox();
+    const box = geometry.boundingBox!;
+    const cx = (box.min.x + box.max.x) / 2;
+    const cy = (box.min.y + box.max.y) / 2;
+    geometry.translate(-cx, -cy, -box.min.z);
+    geometry.computeBoundingBox();
+    geometry.computeBoundingSphere();
+    return {
+      name: item.name,
+      geometry,
+      depthY: box.max.y - box.min.y,
+    };
+  });
+
+  // Side-by-side print-bed layout along Y when assembly has 2+ parts
+  if (compiled.length > 1) {
+    const gapMm = 15;
+    const totalDepthY =
+      compiled.reduce((acc, p) => acc + p.depthY, 0) + gapMm * (compiled.length - 1);
+    let cursorY = -totalDepthY / 2;
+
+    for (const part of compiled) {
+      const targetCenterY = cursorY + part.depthY / 2;
+      part.geometry.translate(0, targetCenterY, 0);
+      part.geometry.computeBoundingBox();
+      part.geometry.computeBoundingSphere();
+      cursorY += part.depthY + gapMm;
+    }
+  }
+
+  return compiled.map(({ name, geometry }) => ({ name, geometry }));
+}
+
+export function executeJscadToGeometry(code: string): THREE.BufferGeometry {
+  const parts = executeJscadToParts(code);
+  return parts[0].geometry;
 }

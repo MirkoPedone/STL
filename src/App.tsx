@@ -28,7 +28,7 @@ import {
   type UserApiKeys,
 } from './lib/storage';
 import { OrganicModePanel } from './components/OrganicModePanel';
-import { CadModePanel } from './components/CadModePanel';
+import { CadModePanel, type GeneratedCadPlateItem } from './components/CadModePanel';
 import { Viewer3DPanel } from './components/Viewer3DPanel';
 import {
   PrintPrepPanel,
@@ -209,13 +209,28 @@ export const App: React.FC = () => {
     setSelectedObjectId(newObj.id);
   };
 
-  const handleModelGenerated = (
-    nextGeom: THREE.BufferGeometry,
-    nextName?: string,
-    nextSource?: string,
-    showAutoScaled?: boolean
-  ) => {
-    addPlateObject(nextGeom, nextName, nextSource, showAutoScaled);
+  const handleCadModelsGenerated = (
+    items: GeneratedCadPlateItem[],
+    hidePreviousIds?: string[]
+  ): string[] => {
+    if (items.length === 0) return [];
+    const now = Date.now();
+    const created: PlateObject[] = items.map((item, idx) => ({
+      id: createObjectId(),
+      name: item.name || `pezzo_cad_${idx + 1}`,
+      sourceLabel: item.sourceLabel ?? null,
+      geometry: item.geometry,
+      autoScaledNotice: Boolean(item.autoScaledNotice),
+      createdAt: now + idx,
+      onPlate: true,
+    }));
+    const hideSet = new Set(hidePreviousIds ?? []);
+    setObjects((prev) => [
+      ...created,
+      ...prev.map((obj) => (hideSet.has(obj.id) ? { ...obj, onPlate: false } : obj)),
+    ]);
+    setSelectedObjectId(created[0].id);
+    return created.map((c) => c.id);
   };
 
   const handleUpdateSelectedGeometry = (
@@ -559,14 +574,15 @@ export const App: React.FC = () => {
           <div hidden={mode !== 'organic'}>
             <OrganicModePanel
               apiStatus={effectiveApiStatus}
-              onModelGenerated={handleModelGenerated}
+              onModelGenerated={addPlateObject}
             />
           </div>
 
           <div hidden={mode !== 'cad'}>
             <CadModePanel
               apiStatus={effectiveApiStatus}
-              onModelGenerated={handleModelGenerated}
+              onModelsGenerated={handleCadModelsGenerated}
+              onCaptureSnapshot={handleCaptureSnapshot}
             />
           </div>
 

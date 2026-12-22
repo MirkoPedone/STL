@@ -1,6 +1,8 @@
 import type {
   ApiConfigStatus,
   CadGenerationResponse,
+  CadQualityMode,
+  CadVisualCheckResponse,
   GenerationProgressEvent,
   PrecheckResult,
   SpaceInspection,
@@ -154,6 +156,7 @@ export async function generateOrRefineCadApi(params: {
   history: Array<{ role: 'user' | 'assistant'; message: string }>;
   currentCode?: string;
   refinementPrompt?: string;
+  qualityMode?: CadQualityMode;
 }): Promise<CadGenerationResponse> {
   const formData = new FormData();
   for (const file of params.files) {
@@ -162,6 +165,9 @@ export async function generateOrRefineCadApi(params: {
   formData.append('description', params.description);
   formData.append('measurements', JSON.stringify(params.measurements));
   formData.append('history', JSON.stringify(params.history));
+  if (params.qualityMode) {
+    formData.append('qualityMode', params.qualityMode);
+  }
   if (params.currentCode) {
     formData.append('currentCode', params.currentCode);
   }
@@ -180,6 +186,39 @@ export async function generateOrRefineCadApi(params: {
     throw new Error(data?.error || 'Errore durante la generazione del solido CAD.');
   }
   return data as CadGenerationResponse;
+}
+
+export async function visualCheckCadApi(params: {
+  snapshotBase64: string;
+  files: File[];
+  description: string;
+  measurements: Array<{ label: string; valueMm: string }>;
+  currentCode: string;
+  qualityMode?: CadQualityMode;
+}): Promise<CadVisualCheckResponse> {
+  const formData = new FormData();
+  for (const file of params.files) {
+    formData.append('photos', file);
+  }
+  formData.append('snapshotBase64', params.snapshotBase64);
+  formData.append('description', params.description);
+  formData.append('measurements', JSON.stringify(params.measurements));
+  formData.append('currentCode', params.currentCode);
+  if (params.qualityMode) {
+    formData.append('qualityMode', params.qualityMode);
+  }
+
+  const res = await fetch('/api/gemini/cad-visual-check', {
+    method: 'POST',
+    headers: buildAuthHeaders(),
+    body: formData,
+  });
+
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data?.error || 'Errore durante la verifica visiva 3D con Gemini.');
+  }
+  return data as CadVisualCheckResponse;
 }
 
 export interface GeminiPrintAdvice {

@@ -56,10 +56,13 @@ export interface CadChatTurn {
 }
 
 export interface CadResponsePayload {
+  designPlan?: string;
   explanation: string;
   summaryDimensions: string;
   parameters: Array<{ name: string; label: string; valueMm: number }>;
   code: string;
+  modelUsed?: string;
+  validationWarnings?: string[];
   stlDownloadUrl?: string;
   stlFileName?: string;
   stlStats?: {
@@ -69,6 +72,18 @@ export interface CadResponsePayload {
     heightMm: number;
     volumeCm3: number;
   };
+  stlParts?: Array<{
+    name: string;
+    stlDownloadUrl: string;
+    stlFileName: string;
+    stlStats: {
+      triangles: number;
+      widthMm: number;
+      depthMm: number;
+      heightMm: number;
+      volumeCm3: number;
+    };
+  }>;
 }
 
 export interface SavedModelItem {
@@ -94,4 +109,5 @@ export interface ServerStatus {
   hasGeminiKey: boolean;
   hasHfToken: boolean;
   geminiModel: string;
+  geminiCadModel?: string;
 }

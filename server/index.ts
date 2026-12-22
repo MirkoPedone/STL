@@ -7,11 +7,14 @@ import cors from 'cors';
 import multer from 'multer';
 import {
   analyzePhotosFor3D,
-  compileJscadToBinaryStlServerSide,
+  compileJscadMultiPartServerSide,
   generateMissingViewsWithGemini,
   generateOrRefineCad,
   optimizePrintSettingsWithGemini,
+  visualCheckAndRefineCad,
+  GEMINI_CAD_MODEL,
   GEMINI_MODEL,
+  type CadQualityMode,
   type UploadedImageBuffer,
   type ViewAngleRole,
 } from './geminiService.ts';
@@ -60,7 +63,7 @@ function storeGeneratedMesh(buffer: Buffer, fileName: string, format: string): s
       generatedMeshCache.delete(key);
     }
   }
-  while (generatedMeshCache.size >= 6) {
+  while (generatedMeshCache.size >= 16) {
     const oldestKey = generatedMeshCache.keys().next().value;
     if (oldestKey) generatedMeshCache.delete(oldestKey);
     else break;
@@ -106,6 +109,7 @@ app.get('/api/status', (_req, res) => {
     hasGeminiKey,
     hasHfToken,
     geminiModel: GEMINI_MODEL,
+    geminiCadModel: GEMINI_CAD_MODEL,
   });
 });
 
@@ -336,6 +340,8 @@ app.post('/api/gemini/cad', upload.array('photos', 4), async (req, res) => {
     const description = String(req.body?.description || '').trim();
     const currentCode = req.body?.currentCode ? String(req.body.currentCode) : undefined;
     const refinementPrompt = req.body?.refinementPrompt ? String(req.body.refinementPrompt).trim() : undefined;
+    const rawQuality = String(req.body?.qualityMode || 'precision').trim();
+    const qualityMode: CadQualityMode = rawQuality === 'fast' ? 'fast' : 'precision';
 
     let measurements: Array<{ label: string; valueMm: number }> = [];
     if (req.body?.measurements) {
@@ -358,8 +364,10 @@ app.post('/api/gemini/cad', upload.array('photos', 4), async (req, res) => {
       }
     }
 
-    if (!currentCode && files.length === 0) {
-      res.status(400).json({ error: 'Carica almeno 1 foto del pezzo tecnico da modellare.' });
+    if (!currentCode && files.length === 0 && !description) {
+      res.status(400).json({
+        error: 'Inserisci una descrizione tecnica quotata oppure carica almeno una foto/disegno.',
+      });
       return;
     }
 
@@ -371,35 +379,70 @@ app.post('/api/gemini/cad', upload.array('photos', 4), async (req, res) => {
       history,
       currentCode,
       refinementPrompt,
+      qualityMode,
       apiKeyOverride: geminiKeyOverride,
     });
 
-    // Also compile binary STL server-side for mobile clients (zero eval/new Function needed on iOS/Android)
+    // Compile binary STL(s) server-side (combined + individual parts for multi-part assemblies)
     let stlDownloadUrl: string | undefined;
     let stlFileName: string | undefined;
-    let stlStats: {
-      triangles: number;
-      widthMm: number;
-      depthMm: number;
-      heightMm: number;
-      volumeCm3: number;
-    } | undefined;
+    let stlStats:
+      | {
+          triangles: number;
+          widthMm: number;
+          depthMm: number;
+          heightMm: number;
+          volumeCm3: number;
+        }
+      | undefined;
+    let stlParts:
+      | Array<{
+          name: string;
+          stlDownloadUrl: string;
+          stlFileName: string;
+          stlStats: {
+            triangles: number;
+            widthMm: number;
+            depthMm: number;
+            heightMm: number;
+            volumeCm3: number;
+          };
+        }>
+      | undefined;
 
     try {
-      const compiled = compileJscadToBinaryStlServerSide(cadResult.code);
-      const baseSlug = (files[0]?.originalName || 'pezzo_cad')
-        .replace(/\.[^.]+$/, '')
-        .replace(/[^a-zA-Z0-9_-]+/g, '_') || 'pezzo_cad';
+      const compiled = compileJscadMultiPartServerSide(cadResult.code);
+      const baseSlug =
+        (files[0]?.originalName || 'pezzo_cad')
+          .replace(/\.[^.]+$/, '')
+          .replace(/[^a-zA-Z0-9_-]+/g, '_') || 'pezzo_cad';
       stlFileName = `${baseSlug}_cad.stl`;
-      const meshId = storeGeneratedMesh(compiled.buffer, stlFileName, 'stl');
+      const meshId = storeGeneratedMesh(compiled.combined.buffer, stlFileName, 'stl');
       stlDownloadUrl = `/api/hf/file/${meshId}`;
       stlStats = {
-        triangles: compiled.triangles,
-        widthMm: compiled.widthMm,
-        depthMm: compiled.depthMm,
-        heightMm: compiled.heightMm,
-        volumeCm3: compiled.volumeCm3,
+        triangles: compiled.combined.triangles,
+        widthMm: compiled.combined.widthMm,
+        depthMm: compiled.combined.depthMm,
+        heightMm: compiled.combined.heightMm,
+        volumeCm3: compiled.combined.volumeCm3,
       };
+      stlParts = compiled.parts.map((part) => {
+        const partSlug = part.name.replace(/[^a-zA-Z0-9_-]+/g, '_') || 'parte';
+        const partFile = `${partSlug}.stl`;
+        const partId = storeGeneratedMesh(part.buffer, partFile, 'stl');
+        return {
+          name: part.name,
+          stlDownloadUrl: `/api/hf/file/${partId}`,
+          stlFileName: partFile,
+          stlStats: {
+            triangles: part.triangles,
+            widthMm: part.widthMm,
+            depthMm: part.depthMm,
+            heightMm: part.heightMm,
+            volumeCm3: part.volumeCm3,
+          },
+        };
+      });
     } catch {
       // Keep web client compatibility even if binary STL helper fails
     }
@@ -409,9 +452,56 @@ app.post('/api/gemini/cad', upload.array('photos', 4), async (req, res) => {
       stlDownloadUrl,
       stlFileName,
       stlStats,
+      stlParts,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Errore durante la generazione CAD con Gemini.';
+    res.status(500).json({ error: msg });
+  }
+});
+
+// 5b. Visual Self-Check & Auto-Repair of rendered 3D CAD model with Gemini Vision
+app.post('/api/gemini/cad-visual-check', upload.array('photos', 4), async (req, res) => {
+  try {
+    const files = filesToUploadedBuffers(req.files as Express.Multer.File[]);
+    const snapshotBase64 = String(req.body?.snapshotBase64 || '').trim();
+    const description = String(req.body?.description || '').trim();
+    const currentCode = String(req.body?.currentCode || '').trim();
+    const rawQuality = String(req.body?.qualityMode || 'precision').trim();
+    const qualityMode: CadQualityMode = rawQuality === 'fast' ? 'fast' : 'precision';
+
+    if (!snapshotBase64 || !currentCode) {
+      res.status(400).json({ error: 'Screenshot 3D o codice CAD mancante per la verifica visiva.' });
+      return;
+    }
+
+    let measurements: Array<{ label: string; valueMm: number }> = [];
+    if (req.body?.measurements) {
+      const parsed = JSON.parse(String(req.body.measurements));
+      if (Array.isArray(parsed)) {
+        measurements = parsed
+          .map((m) => ({
+            label: String(m.label || '').trim(),
+            valueMm: Number(String(m.valueMm).replace(',', '.')),
+          }))
+          .filter((m) => m.label && Number.isFinite(m.valueMm) && m.valueMm > 0);
+      }
+    }
+
+    const geminiKeyOverride = req.header('x-gemini-api-key') || undefined;
+    const result = await visualCheckAndRefineCad({
+      snapshotBase64,
+      images: files,
+      description,
+      measurements,
+      currentCode,
+      qualityMode,
+      apiKeyOverride: geminiKeyOverride,
+    });
+
+    res.json(result);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Errore durante la verifica visiva 3D con Gemini.';
     res.status(500).json({ error: msg });
   }
 });

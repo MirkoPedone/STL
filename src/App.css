@@ -247,13 +247,7 @@ body,
 
 .measurements-fieldset legend {
   padding: 0;
-  float: left;
-}
-
-.measurements-fieldset .block-header-row::after {
-  content: "";
-  display: table;
-  clear: both;
+  margin-block-end: 0.25rem;
 }
 
 .field-label-row,
@@ -2366,6 +2360,122 @@ progress::-moz-progress-bar {
 
 .btn-export-3mf:hover:not(:disabled) {
   background: #009236;
+}
+
+.cad-description-textarea {
+  width: 100%;
+  height: auto;
+  field-sizing: content;
+  min-block-size: 5lh;
+  max-block-size: 16lh;
+}
+
+.cad-quality-fieldset {
+  margin: 0;
+  min-inline-size: 0;
+}
+
+.cad-quality-fieldset legend {
+  padding: 0;
+  margin-block-end: 0.25rem;
+}
+
+.cad-quality-options {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.cad-quality-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  padding: 0.52rem 0.65rem;
+  border-radius: 5px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  cursor: pointer;
+  transition: border-color 0.15s, background-color 0.15s;
+}
+
+.cad-quality-option:hover {
+  border-color: var(--border-strong);
+}
+
+.cad-quality-option.selected {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: var(--accent-soft);
+}
+
+.cad-quality-option input[type="radio"] {
+  margin-top: 0.2rem;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.cad-quality-option strong {
+  display: block;
+  font-size: 0.8rem;
+  color: var(--text-primary);
+}
+
+.cad-quality-option span {
+  display: block;
+  font-size: 0.74rem;
+  color: var(--text-secondary);
+}
+
+.cad-metrics-card {
+  gap: 0.55rem;
+}
+
+.cad-parts-metrics-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.38rem;
+}
+
+.cad-part-metric-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem 0.65rem;
+  padding: 0.42rem 0.58rem;
+  border-radius: 4px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  font-size: 0.77rem;
+}
+
+.cad-part-metric-sub {
+  color: var(--text-secondary);
+  font-size: 0.73rem;
+  font-family: var(--font-mono);
+}
+
+.btn-visual-check {
+  width: 100%;
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.08);
+  color: #bae6fd;
+}
+
+.btn-visual-check:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: var(--accent-bright);
+  color: #ffffff;
+}
+
+.visual-findings-list {
+  margin: 0.25rem 0 0;
+  padding-inline-start: 1.1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.18rem;
+  font-size: 0.76rem;
 }
 
 .spin {

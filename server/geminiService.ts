@@ -1,9 +1,12 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import jscadModule from '@jscad/modeling';
 
-const jscad = (jscadModule as unknown as { default?: typeof jscadModule }).default ?? jscadModule;
+const rawJscad = (jscadModule as unknown as { default?: typeof jscadModule }).default ?? jscadModule;
 
 export const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+export const GEMINI_CAD_MODEL = process.env.GEMINI_CAD_MODEL?.trim() || 'gemini-2.5-pro';
+
+export type CadQualityMode = 'precision' | 'fast';
 
 function getGeminiClient(apiKeyOverride?: string): GoogleGenAI {
   const apiKey = apiKeyOverride?.trim() || process.env.GEMINI_API_KEY?.trim();
@@ -19,6 +22,70 @@ export interface UploadedImageBuffer {
   buffer: Buffer;
   mimeType: string;
   originalName: string;
+}
+
+/**
+ * Defensive @jscad/modeling wrapper identical to the client-side runner,
+ * clamping roundRadius slightly below half of the smallest dimension so minor
+ * rounding overshoots never throw unexpectedly.
+ */
+function createSafeJscad() {
+  const safePrimitives = {
+    ...rawJscad.primitives,
+    roundedCuboid: (opts?: {
+      size?: [number, number, number];
+      center?: [number, number, number];
+      roundRadius?: number;
+      segments?: number;
+    }) => {
+      if (opts && Array.isArray(opts.size) && typeof opts.roundRadius === 'number') {
+        const maxR = Math.max(0.01, Math.min(...opts.size) / 2 - 0.05);
+        return rawJscad.primitives.roundedCuboid({
+          ...opts,
+          roundRadius: Math.min(Math.max(0.01, opts.roundRadius), maxR),
+        });
+      }
+      return rawJscad.primitives.roundedCuboid(opts);
+    },
+    roundedRectangle: (opts?: {
+      size?: [number, number];
+      center?: [number, number];
+      roundRadius?: number;
+      segments?: number;
+    }) => {
+      if (opts && Array.isArray(opts.size) && typeof opts.roundRadius === 'number') {
+        const maxR = Math.max(0.01, Math.min(...opts.size) / 2 - 0.05);
+        return rawJscad.primitives.roundedRectangle({
+          ...opts,
+          roundRadius: Math.min(Math.max(0.01, opts.roundRadius), maxR),
+        });
+      }
+      return rawJscad.primitives.roundedRectangle(opts);
+    },
+    roundedCylinder: (opts?: {
+      radius?: number;
+      height?: number;
+      center?: [number, number, number];
+      roundRadius?: number;
+      segments?: number;
+    }) => {
+      if (opts && typeof opts.roundRadius === 'number') {
+        const r = opts.radius ?? 1;
+        const h = opts.height ?? 2;
+        const maxR = Math.max(0.01, Math.min(r, h / 2) - 0.05);
+        return rawJscad.primitives.roundedCylinder({
+          ...opts,
+          roundRadius: Math.min(Math.max(0.01, opts.roundRadius), maxR),
+        });
+      }
+      return rawJscad.primitives.roundedCylinder(opts);
+    },
+  };
+
+  return {
+    ...rawJscad,
+    primitives: safePrimitives,
+  };
 }
 
 export async function analyzePhotosFor3D(images: UploadedImageBuffer[], apiKeyOverride?: string) {
@@ -108,12 +175,23 @@ Rispondi ESCLUSIVAMENTE in JSON valido secondo lo schema richiesto, in lingua it
   return JSON.parse(rawText);
 }
 
-const JSCAD_SYSTEM_INSTRUCTION = `Sei un ingegnere CAD senior specializzato nella progettazione di pezzi meccanici e funzionali stampabili in 3D (FDM/SLA) usando @jscad/modeling v2 in JavaScript.
-Il tuo compito è generare un solido 3D chiuso (manifold/watertight) in SCALA REALE (1 unità = 1 millimetro, asse Z verticale verso l'alto).
+const JSCAD_SYSTEM_INSTRUCTION = `Sei un ingegnere CAD meccanico senior specializzato nella progettazione parametrica di pezzi tecnici e assiemi stampabili in 3D (FDM/SLA) usando @jscad/modeling v2 in JavaScript.
+Il tuo compito è generare solidi 3D chiusi (manifold/watertight), dimensionalmente ESATTI in SCALA REALE (1 unità = 1 millimetro, asse Z verticale verso l'alto).
 
 REGOLE RIGOROSE SUL CODICE @jscad/modeling v2:
-1. Il campo "code" deve contenere una funzione JavaScript pura chiamata \`buildModel(jscad)\` che restituisce UN SINGOLO solido \`geom3\` (oppure un \`union(...)\` di solidi \`geom3\`). NON usare \`import\`, \`require\` o \`export\`: usa solo l'oggetto \`jscad\` passato come parametro!
-2. Struttura esatta richiesta per "code":
+1. Il campo "code" deve contenere una funzione JavaScript pura chiamata \`buildModel(jscad)\`. NON usare \`import\`, \`require\` o \`export\`: usa solo l'oggetto \`jscad\` passato come parametro!
+2. FORMATO DI RITORNO (SINGOLO PEZZO vs ASSIEME MULTI-PARTE):
+   - Se il progetto è UN SOLO PEZZO rigido, restituisci un singolo solido \`geom3\` appoggiato a \`Z = 0\`:
+     \`return align({ modes: ['center', 'center', 'min'] }, solid);\`
+   - Se il progetto comprende PIÙ PARTI SEPARATE / ACCOPPIABILI (es. Base inferiore + Coperchio superiore, scatola + tappo, supporto + ghiera), RESTITUISCI SEMPRE un array di parti nominate, CIASCUNA appoggiata a \`Z = 0\` (MAI impilate a mezz'aria e MAI fuse in un unico \`union\`!):
+     \`\`\`js
+     return [
+       { name: 'Base_inferiore', solid: align({ modes: ['center', 'center', 'min'] }, baseSolid) },
+       { name: 'Coperchio_superiore', solid: align({ modes: ['center', 'center', 'min'] }, lidSolid) },
+     ];
+     \`\`\`
+   - Ogni singola parte deve essere un solido continuo (un unico guscio chiuso appoggiato su Z = 0, senza componenti fluttuanti nel vuoto!). Quando unisci maniglie, sponde, nervature o bossoli a una piastra con \`union(piastra, elemento)\`, fai SEMPRE compenetrare l'elemento dentro la piastra di almeno \`0.5 mm\` (es. \`zBottom = plateTop - 0.5\`) per evitare facce complanari degeneri o distacchi.
+3. STRUTTURA ESATTA RICHIESTA PER "code":
 \`\`\`js
 function buildModel(jscad) {
   const { cuboid, roundedCuboid, cylinder, cylinderElliptic, roundedCylinder, sphere, torus, polygon, rectangle, circle, roundedRectangle } = jscad.primitives;
@@ -125,54 +203,455 @@ function buildModel(jscad) {
 
   // Definisci tutti i parametri dimensionali in mm all'inizio come costanti chiare
   // ...
-  return resultSolid;
 }
 \`\`\`
-3. ATTENZIONE ALLE CONVENZIONI DI @jscad/modeling v2:
-   - \`cuboid({ size: [x, y, z], center: [cx, cy, cz] })\`: centrato di default in \`[0, 0, 0]\` (quindi va da \`-z/2\` a \`+z/2\`). Per appoggiarlo a Z=0 usa \`center: [0, 0, z / 2]\` o \`align({ modes: ['center', 'center', 'min'] }, solid)\`.
-   - \`roundedCuboid({ size: [x, y, z], roundRadius: r, segments: 24 })\`: \`roundRadius\` DEVE essere strettamente minore di \`Math.min(x, y, z) / 2 - 0.05\`, altrimenti JSCAD lancia errore! Per piastre sottili preferisci \`extrudeLinear({ height: z }, roundedRectangle({ size: [x, y], roundRadius: r, segments: 32 }))\` (dove \`roundRadius < Math.min(x, y) / 2 - 0.05\`).
-   - \`cylinder({ radius: r, height: h, center: [cx, cy, cz], segments: 48 })\`: asse lungo Z, centrato di default in \`[0, 0, 0]\`! NON esiste parametro \`diameter\`, usa SEMPRE \`radius: diametro / 2\`!
-   - \`extrudeLinear({ height: h }, shape2D)\`: estrude una forma 2D (\`geom2\` come \`polygon\`, \`rectangle\`, \`roundedRectangle\`, \`circle\`, \`subtract(shape2dA, shape2dB)\`) da \`Z = 0\` fino a \`Z = h\`. È perfetto per staffe a L/U, flange, piastre forate, ganci sagomati e profili tecnici!
-   - \`polygon({ points: [[x0, y0], [x1, y1], ...] })\`: i punti 2D devono essere elencati in senso ANTIORARIO (CCW) senza auto-intersezioni e senza ripetere l'ultimo punto uguale al primo.
+4. PATTERN CRITICO PER PROFILI ESTRUSI, SCANALATURE PARALLELE, GUIDE E CANALI:
+   - NON usare mai un loop di decine di \`subtract(cuboid, cylinder)\` in 3D quando la sezione trasversale è costante lungo la lunghezza: in BSP 3D è lento e soggetto a errori di assi/coordinate!
+   - COSTRUISCI SEMPRE la **sezione trasversale 2D** nel piano XY (\`geom2\`) e poi estrudila con \`extrudeLinear({ height: length }, profile2d)\` + \`rotateX(Math.PI / 2, ...)\`!
+   - Esempio canonico per una piastra con N scanalature semicircolari concave parallele e sponde laterali:
+     \`\`\`js
+     // Sezione trasversale 2D nel piano XY: X = larghezza, Y = altezza
+     let profile2d = union(
+       rectangle({ size: [innerW, plateH], center: [0, plateH / 2] }),
+       rectangle({ size: [wallW, wallH], center: [-(innerW + wallW) / 2, wallH / 2] }),
+       rectangle({ size: [wallW, wallH], center: [(innerW + wallW) / 2, wallH / 2] })
+     );
+     const grooveCuts = [];
+     for (let i = 0; i < grooveCount; i++) {
+       const cx = -innerW / 2 + grooveRadius + i * pitch;
+       grooveCuts.push(circle({ radius: grooveRadius, center: [cx, plateH], segments: 32 }));
+     }
+     profile2d = subtract(profile2d, ...grooveCuts);
+     const baseSolid = align(
+       { modes: ['center', 'center', 'min'] },
+       rotateX(Math.PI / 2, extrudeLinear({ height: length }, profile2d))
+     );
+     \`\`\`
+   - Per un coperchio con scanalature sul lato inferiore e maniglie sul lato superiore: costruisci la sezione 2D del coperchio con i cerchi sottratti sul bordo inferiore (\`center: [cx, 0]\`) — se la larghezza del coperchio ha gioco laterale (es. 286 mm rispetto a 288 mm), usa comunque lo stesso passo e centro delle scanalature (\`cx = -(grooveCount * pitch) / 2 + grooveRadius + i * pitch\`) così restano perfettamente allineate e il 2D \`subtract\` rifila automaticamente i bordi! Poi estrudi lungo la lunghezza, ruota con \`rotateX(Math.PI / 2, ...)\`, allinea a Z=0 e aggiungi le maniglie sulla faccia superiore con \`union(lidPlate, handle1, handle2)\` facendole compenetrare di 1 mm nella piastra.
+5. ATTENZIONE ALLE CONVENZIONI DI @jscad/modeling v2:
+   - \`cuboid({ size: [x, y, z], center: [cx, cy, cz] })\`: centrato di default in \`[0, 0, 0]\`.
+   - \`roundedCuboid({ size: [x, y, z], roundRadius: r, segments: 16 })\`: \`roundRadius\` DEVE essere strettamente minore di \`Math.min(x, y, z) / 2 - 0.1\`. Per piastre sottili preferisci \`extrudeLinear({ height: z }, roundedRectangle({ size: [x, y], roundRadius: r, segments: 24 }))\`.
+   - \`cylinder({ radius: r, height: h, center: [cx, cy, cz], segments: 36 })\`: asse lungo Z, centrato in \`[0, 0, 0]\`. NON esiste \`diameter\`, usa SEMPRE \`radius: diametro / 2\`.
+   - \`polygon({ points: [[x0, y0], [x1, y1], ...] })\`: punti in senso ANTIORARIO (CCW), senza auto-intersezioni e senza ripetere il primo punto alla fine.
    - NON mescolare mai \`geom2\` (2D) e \`geom3\` (3D) dentro lo stesso \`union\` o \`subtract\`.
-   - Quando scavi fori passanti o tasche con \`subtract(corpo, foro1, foro2)\`, fai sempre sporgere il cilindro/cuboide di taglio di almeno \`+1 mm\` oltre entrambe le facce per evitare facce complanari degeneri.
+   - Quando scavi fori passanti o tasche in 3D con \`subtract\`, fai sporgere il solido di taglio di almeno \`+1 mm\` oltre entrambe le facce per evitare facce complanari degeneri.
    - Tutte le rotazioni (\`rotateX\`, \`rotateY\`, \`rotateZ\`) usano RADIANTI (\`Math.PI / 2\` per 90°).
-4. PROGETTAZIONE MECCANICA REALISTICA:
-   - Osserva attentamente le foto caricate: conta fori, asole, nervature di rinforzo (gussets), smussi, raccordi, spessori delle pareti e proporzioni relative.
-   - Rispetta al millimetro le misure reali fornite dall'utente e deduci in proporzione coerente dalle foto le quote secondarie non specificate, garantendo spessori robusti per la stampa 3D (minimo 2-3 mm salvo diversa indicazione).
-   - Appoggia il pezzo sul piano \`Z = 0\` centrato in \`X = 0, Y = 0\` usando \`align({ modes: ['center', 'center', 'min'] }, solid)\` alla fine della funzione.
-   - Se l'utente invia un messaggio di modifica iterativa (es. "allarga il foro centrale di 2 mm"), parti dal \`currentCode\` fornito, mantieni intatta tutta la geometria esistente e applica con precisione solo le modifiche richieste aggiornando anche l'elenco \`parameters\`.`;
+   - Nota sulle rotazioni di \`extrudeLinear\`: un profilo 2D nel piano XY estruso lungo Z da \`0\` a \`L\`, dopo \`rotateX(Math.PI / 2, ...)\`, mappa \`X -> X\`, \`Y (altezza profilo) -> Z\`, \`Z (estrusione) -> -Y\`. Verifica sempre gli assi prima di posizionare maniglie o fori!
+6. GESTIONE PRIORITÀ TRA SPECIFICA TESTUALE, QUOTE E FOTO:
+   - Rispetta al millimetro tutte le misure numeriche esplicite fornite dall'utente.
+   - Se una foto di riferimento generica contraddice le quote esplicite o il disegno tecnico quotato (es. numero di scanalature o presenza di maniglie), SEGUI SEMPRE le quote esplicite e il disegno tecnico, segnalandolo chiaramente in \`explanation\`.
+   - Se il testo dell'utente contiene per errore due specifiche o varianti complete diverse incollate insieme, modella con precisione assoluta la PRIMA variante completa e avvisa chiaramente in \`explanation\` che è stata rilevata una seconda variante (che può essere generata separatamente).
+   - Compila prima \`designPlan\` elencando parti, sistema di assi, quote finali X × Y × Z di ogni parte e strategia geometrica (2D→estrusione vs 3D CSG), poi scrivi \`code\` coerente al 100% con \`designPlan\`.
+   - In caso di modifica iterativa, parti dal \`currentCode\` fornito, mantieni intatta tutta la geometria esistente e applica con precisione solo le modifiche richieste.`;
 
-function validateJscadServerSide(code: string): { ok: boolean; polygonCount?: number; error?: string } {
+export interface CadPartMetrics {
+  name: string;
+  triangles: number;
+  widthMm: number;
+  depthMm: number;
+  heightMm: number;
+  minZ: number;
+  maxZ: number;
+  volumeCm3: number;
+  shellCount: number;
+  floatingShells: number;
+}
+
+export interface CadValidationReport {
+  ok: boolean;
+  hardError?: string;
+  issues: string[];
+  warnings: string[];
+  parts: CadPartMetrics[];
+  totalTriangles: number;
+}
+
+interface ExtractedNamedSolid {
+  name: string;
+  solid: unknown;
+}
+
+interface RawTri {
+  a: [number, number, number];
+  b: [number, number, number];
+  c: [number, number, number];
+}
+
+function cleanJsCode(code: string): string {
+  return code
+    .replace(/^```(?:javascript|js|ts)?\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+}
+
+function sanitizePartName(raw: string, fallbackIdx: number): string {
+  const cleaned = raw
+    .trim()
+    .replace(/[^\p{L}\p{N}_-]+/gu, '_')
+    .replace(/^_+|_+$/g, '');
+  return cleaned || `Parte_${fallbackIdx + 1}`;
+}
+
+function isGeom3Like(val: unknown): boolean {
+  if (!val || typeof val !== 'object') return false;
   try {
-    const cleanCode = code
-      .replace(/^```(?:javascript|js|ts)?\s*/i, '')
-      .replace(/\s*```$/i, '')
-      .trim();
+    const polys = rawJscad.geometries.geom3.toPolygons(val as never);
+    return Array.isArray(polys);
+  } catch {
+    return false;
+  }
+}
 
-    const factory = new Function(
-      'jscad',
-      `"use strict";\n${cleanCode}\n; if (typeof buildModel !== "function") { throw new Error("La funzione buildModel(jscad) non è definita."); } return buildModel(jscad);`
-    );
-    const result = factory(jscad);
-    if (!result) {
-      return { ok: false, error: 'buildModel(jscad) ha restituito null o undefined.' };
+function extractNamedSolidsFromResult(rawResult: unknown): ExtractedNamedSolid[] {
+  if (!rawResult) return [];
+
+  // Format 1: { parts: [...] }
+  if (
+    typeof rawResult === 'object' &&
+    !Array.isArray(rawResult) &&
+    'parts' in (rawResult as Record<string, unknown>) &&
+    Array.isArray((rawResult as Record<string, unknown>).parts)
+  ) {
+    return extractNamedSolidsFromResult((rawResult as Record<string, unknown>).parts);
+  }
+
+  // Format 2: Array of { name, solid } or Array of geom3
+  if (Array.isArray(rawResult)) {
+    const parts: ExtractedNamedSolid[] = [];
+    for (let i = 0; i < rawResult.length; i++) {
+      const item = rawResult[i];
+      if (!item) continue;
+      if (typeof item === 'object' && 'solid' in (item as Record<string, unknown>)) {
+        const obj = item as { name?: string; solid: unknown };
+        if (isGeom3Like(obj.solid)) {
+          parts.push({
+            name: sanitizePartName(String(obj.name || `Parte_${i + 1}`), i),
+            solid: obj.solid,
+          });
+        }
+      } else if (isGeom3Like(item)) {
+        parts.push({
+          name: `Parte_${i + 1}`,
+          solid: item,
+        });
+      }
     }
-    const solid = Array.isArray(result) ? jscad.booleans.union(...result) : result;
-    const polygons = jscad.geometries.geom3.toPolygons(solid);
-    if (!Array.isArray(polygons) || polygons.length < 4) {
-      return {
-        ok: false,
-        error: `Geometria non valida o non tridimensionale (poligoni generati: ${polygons?.length ?? 0}). Assicurati di restituire un geom3 valido.`,
-      };
+    return parts;
+  }
+
+  // Format 3: Single geom3
+  if (isGeom3Like(rawResult)) {
+    return [{ name: 'Modello', solid: rawResult }];
+  }
+
+  return [];
+}
+
+function triangulateGeom3(solid: unknown): {
+  tris: RawTri[];
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  minZ: number;
+  maxZ: number;
+  volumeCm3: number;
+} {
+  const polygons = rawJscad.geometries.geom3.toPolygons(solid as never) as Array<{
+    vertices: Array<[number, number, number]>;
+  }>;
+
+  const tris: RawTri[] = [];
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+  let signedVolMm3 = 0;
+
+  for (const poly of polygons) {
+    const verts = poly.vertices;
+    if (!verts || verts.length < 3) continue;
+    for (let i = 1; i < verts.length - 1; i++) {
+      const a = verts[0];
+      const b = verts[i];
+      const c = verts[i + 1];
+      tris.push({ a, b, c });
+      for (const p of [a, b, c]) {
+        if (p[0] < minX) minX = p[0];
+        if (p[0] > maxX) maxX = p[0];
+        if (p[1] < minY) minY = p[1];
+        if (p[1] > maxY) maxY = p[1];
+        if (p[2] < minZ) minZ = p[2];
+        if (p[2] > maxZ) maxZ = p[2];
+      }
+      const bcx = b[1] * c[2] - b[2] * c[1];
+      const bcy = b[2] * c[0] - b[0] * c[2];
+      const bcz = b[0] * c[1] - b[1] * c[0];
+      signedVolMm3 += (a[0] * bcx + a[1] * bcy + a[2] * bcz) / 6;
     }
-    return { ok: true, polygonCount: polygons.length };
+  }
+
+  return {
+    tris,
+    minX,
+    maxX,
+    minY,
+    maxY,
+    minZ,
+    maxZ,
+    volumeCm3: Number((Math.abs(signedVolMm3) / 1000).toFixed(2)),
+  };
+}
+
+/**
+ * Connected-component shell analyzer via quantized vertex union-find.
+ * Detects disconnected islands and shells floating above the part's bottom plane.
+ */
+function analyzeConnectedShells(tris: RawTri[], partMinZ: number): {
+  shellCount: number;
+  floatingShells: number;
+} {
+  const n = tris.length;
+  if (n === 0) return { shellCount: 0, floatingShells: 0 };
+
+  const parent = new Int32Array(n);
+  for (let i = 0; i < n; i++) parent[i] = i;
+
+  const find = (x: number): number => {
+    while (parent[x] !== x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
+    }
+    return x;
+  };
+  const unite = (a: number, b: number) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[ra] = rb;
+  };
+
+  // Quantize to 0.05 mm so tiny floating-point tolerances still connect adjacent triangles
+  const vertOwner = new Map<string, number>();
+  const keyOf = (p: [number, number, number]) =>
+    `${Math.round(p[0] * 20)},${Math.round(p[1] * 20)},${Math.round(p[2] * 20)}`;
+
+  for (let i = 0; i < n; i++) {
+    const t = tris[i];
+    for (const p of [t.a, t.b, t.c]) {
+      const k = keyOf(p);
+      const prev = vertOwner.get(k);
+      if (prev === undefined) {
+        vertOwner.set(k, i);
+      } else {
+        unite(i, prev);
+      }
+    }
+  }
+
+  const shellMinZ = new Map<number, number>();
+  const shellTriCount = new Map<number, number>();
+
+  for (let i = 0; i < n; i++) {
+    const root = find(i);
+    const t = tris[i];
+    const triMinZ = Math.min(t.a[2], t.b[2], t.c[2]);
+    const curMin = shellMinZ.get(root);
+    if (curMin === undefined || triMinZ < curMin) {
+      shellMinZ.set(root, triMinZ);
+    }
+    shellTriCount.set(root, (shellTriCount.get(root) || 0) + 1);
+  }
+
+  let floatingShells = 0;
+  for (const [root, sMinZ] of shellMinZ.entries()) {
+    const count = shellTriCount.get(root) || 0;
+    // Ignore microscopic numerical slivers (< 4 tris)
+    if (count >= 4 && sMinZ - partMinZ > 0.5) {
+      floatingShells++;
+    }
+  }
+
+  return {
+    shellCount: shellMinZ.size,
+    floatingShells,
+  };
+}
+
+function executeBuildModelServerSide(code: string): ExtractedNamedSolid[] {
+  const cleanCode = cleanJsCode(code);
+  const safeJscad = createSafeJscad();
+  const factory = new Function(
+    'jscad',
+    `"use strict";\n${cleanCode}\n; if (typeof buildModel !== "function") { throw new Error("La funzione buildModel(jscad) non è definita."); } return buildModel(jscad);`
+  );
+  const rawResult = factory(safeJscad);
+  return extractNamedSolidsFromResult(rawResult);
+}
+
+interface ValidationContext {
+  description: string;
+  measurements: Array<{ label: string; valueMm: number }>;
+  refinementPrompt?: string;
+  summaryDimensions?: string;
+  parameters?: Array<{ name: string; label: string; valueMm: number }>;
+}
+
+const CURVED_OR_MACHINED_REGEX =
+  /\b(scanalatur\w*|solc\w*|for[oi]|raggio|diametro|cilindr\w*|semicircol\w*|manigli\w*|smuss\w*|raccord\w*|asola|asole|ingranagg\w*|filett\w*|curv\w*|arc[oi]|groove\w*|channel\w*|hole\w*|slot\w*|radius|diameter|fillet\w*|chamfer\w*|handle\w*|gear\w*|cylinder\w*|circle\w*|semicirc\w*)\b/i;
+
+const MULTI_PART_REQUEST_REGEX =
+  /\b(due parti|2 parti|più parti|parti separate|pezzi separati|base[\s\S]{0,80}coperchio|coperchio[\s\S]{0,60}mobile|accoppiabil\w*|scatola[\s\S]{0,40}tappo|two parts|separate parts|lid and base|mating parts)\b/i;
+
+function validateJscadServerSide(code: string, ctx?: ValidationContext): CadValidationReport {
+  let extracted: ExtractedNamedSolid[];
+  try {
+    extracted = executeBuildModelServerSide(code);
   } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
     return {
       ok: false,
-      error: err instanceof Error ? err.message : String(err),
+      hardError: msg,
+      issues: [`Errore di esecuzione JavaScript/@jscad/modeling: ${msg}`],
+      warnings: [],
+      parts: [],
+      totalTriangles: 0,
     };
   }
+
+  if (extracted.length === 0) {
+    return {
+      ok: false,
+      hardError: 'buildModel(jscad) non ha restituito alcun solido geom3 valido.',
+      issues: ['buildModel(jscad) non ha restituito alcun solido geom3 valido (né un singolo geom3 né un array [{ name, solid }]).'],
+      warnings: [],
+      parts: [],
+      totalTriangles: 0,
+    };
+  }
+
+  const parts: CadPartMetrics[] = [];
+  const issues: string[] = [];
+  const warnings: string[] = [];
+  let totalTriangles = 0;
+
+  for (const item of extracted) {
+    const geo = triangulateGeom3(item.solid);
+    if (geo.tris.length < 4 || !Number.isFinite(geo.minX)) {
+      issues.push(
+        `La parte "${item.name}" non contiene una geometria 3D valida (triangoli: ${geo.tris.length}).`
+      );
+      continue;
+    }
+
+    const widthMm = Number((geo.maxX - geo.minX).toFixed(2));
+    const depthMm = Number((geo.maxY - geo.minY).toFixed(2));
+    const heightMm = Number((geo.maxZ - geo.minZ).toFixed(2));
+    const { shellCount, floatingShells } = analyzeConnectedShells(geo.tris, geo.minZ);
+
+    totalTriangles += geo.tris.length;
+    parts.push({
+      name: item.name,
+      triangles: geo.tris.length,
+      widthMm,
+      depthMm,
+      heightMm,
+      minZ: Number(geo.minZ.toFixed(2)),
+      maxZ: Number(geo.maxZ.toFixed(2)),
+      volumeCm3: geo.volumeCm3,
+      shellCount,
+      floatingShells,
+    });
+
+    if (geo.volumeCm3 <= 0.001) {
+      issues.push(`La parte "${item.name}" ha volume nullo (${geo.volumeCm3} cm³).`);
+    }
+    if (floatingShells > 0) {
+      issues.push(
+        `La parte "${item.name}" contiene ${floatingShells} guscio/i separati sospesi a mezz'aria (minZ > 0.5 mm sopra il fondo). Se si tratta di più parti separate (es. base + coperchio), restituiscile come array di parti nominate [{ name, solid }, ...] ciascuna appoggiata a Z=0! Se sono maniglie/sponde, falle compenetrare di 0.5–1 mm nel corpo prima di union().`
+      );
+    }
+  }
+
+  if (parts.length === 0) {
+    return {
+      ok: false,
+      hardError: issues[0] || 'Nessuna parte valida generata.',
+      issues,
+      warnings,
+      parts,
+      totalTriangles,
+    };
+  }
+
+  // Semantic & dimensional sanity checks
+  const fullText = `${ctx?.description || ''} ${ctx?.refinementPrompt || ''}`;
+  const expectsCurvesOrFeatures = CURVED_OR_MACHINED_REGEX.test(fullText);
+  const expectsMultiPart = MULTI_PART_REQUEST_REGEX.test(ctx?.description || '');
+
+  // Check if curved/grooved features completely vanished (e.g. plain 12-triangle boxes!)
+  if (expectsCurvesOrFeatures) {
+    const lowPolyParts = parts.filter((p) => p.triangles <= 24);
+    if (lowPolyParts.length === parts.length) {
+      issues.push(
+        `Geometria troppo semplice (${parts.map((p) => `${p.name}: ${p.triangles} triangoli`).join(', ')}): equivale a semplici parallelepipedi lisci! Le scanalature, curve, fori o dettagli richiesti nella descrizione NON sono stati scolpiti nel solido. Usa una sezione 2D (geom2 con rectangle/circle/polygon) + extrudeLinear oppure verifica che i tagli booleani intersechino davvero la piastra.`
+      );
+    }
+  }
+
+  // Check if user requested 2+ separate parts but Gemini returned a single fused solid
+  if (expectsMultiPart && parts.length === 1) {
+    issues.push(
+      `La richiesta descrive un assieme composto da parti separate e accoppiabili (es. Base + Coperchio), ma buildModel(jscad) ha restituito un solo solido (${parts[0].name}: ${parts[0].widthMm}×${parts[0].depthMm}×${parts[0].heightMm} mm). Restituisci invece un array di parti nominate [{ name: 'Base_inferiore', solid: ... }, { name: 'Coperchio_superiore', solid: ... }], ciascuna appoggiata a Z=0.`
+    );
+  }
+
+  // Check dimensional consistency against explicit measurements
+  const actualMaxDim = Math.max(...parts.map((p) => Math.max(p.widthMm, p.depthMm, p.heightMm)));
+  if (ctx?.measurements && ctx.measurements.length > 0) {
+    const maxMeasured = Math.max(...ctx.measurements.map((m) => m.valueMm));
+    if (maxMeasured >= 10 && (actualMaxDim < maxMeasured * 0.45 || actualMaxDim > maxMeasured * 2.5)) {
+      issues.push(
+        `Discrepanza dimensionale critica: quota di riferimento massima richiesta ${maxMeasured} mm, ma il solido generato ha dimensione massima reale ${actualMaxDim} mm (${parts.map((p) => `${p.name}: ${p.widthMm}×${p.depthMm}×${p.heightMm} mm`).join('; ')}).`
+      );
+    }
+  }
+
+  // Check dimensional consistency against declared parameters (catches hallucinated scales like 60 mm vs 300 mm)
+  if (ctx?.parameters && ctx.parameters.length > 0) {
+    const dimensionalParams = ctx.parameters.filter(
+      (p) =>
+        Number.isFinite(p.valueMm) &&
+        p.valueMm >= 20 &&
+        !/numero|count|quantit|angol|deg|grad|scanalature|fori$/i.test(`${p.name} ${p.label}`)
+    );
+    if (dimensionalParams.length > 0) {
+      const maxDeclaredParam = Math.max(...dimensionalParams.map((p) => p.valueMm));
+      if (actualMaxDim < maxDeclaredParam * 0.5 || actualMaxDim > maxDeclaredParam * 2.5) {
+        issues.push(
+          `Incoerenza tra parametri dichiarati (max ${maxDeclaredParam} mm) e bounding box reale generata (max ${actualMaxDim} mm: ${parts.map((p) => `${p.name}: ${p.widthMm}×${p.depthMm}×${p.heightMm} mm`).join('; ')}). Correggi la scala del codice in modo che corrisponda esattamente ai parametri in mm.`
+        );
+      }
+    }
+  }
+
+  // Soft check: single part with multiple non-floating shells might still be unintended
+  for (const p of parts) {
+    if (p.shellCount > 1 && p.floatingShells === 0) {
+      warnings.push(
+        `La parte "${p.name}" contiene ${p.shellCount} gusci separati appoggiati sul piano Z=0.`
+      );
+    }
+  }
+
+  return {
+    ok: issues.length === 0,
+    issues,
+    warnings,
+    parts,
+    totalTriangles,
+  };
 }
 
 export interface CompiledStlResult {
@@ -184,78 +663,33 @@ export interface CompiledStlResult {
   volumeCm3: number;
 }
 
-/**
- * Compiles @jscad/modeling v2 code server-side directly into a binary STL Buffer
- * centered in X/Y and placed flush on Z=0 (ideal for mobile clients & App Store safety).
- */
-export function compileJscadToBinaryStlServerSide(code: string): CompiledStlResult {
-  const cleanCode = code
-    .replace(/^```(?:javascript|js|ts)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
+export interface CompiledMultiPartStlResult {
+  combined: CompiledStlResult;
+  parts: Array<CompiledStlResult & { name: string }>;
+}
 
-  const factory = new Function(
-    'jscad',
-    `"use strict";\n${cleanCode}\n; if (typeof buildModel !== "function") { throw new Error("La funzione buildModel(jscad) non è definita."); } return buildModel(jscad);`
-  );
-  const rawResult = factory(jscad);
-  const solid = Array.isArray(rawResult) ? jscad.booleans.union(...rawResult) : rawResult;
-  const polygons = jscad.geometries.geom3.toPolygons(solid) as Array<{
-    vertices: Array<[number, number, number]>;
-  }>;
-
-  const tris: Array<[[number, number, number], [number, number, number], [number, number, number]]> = [];
-  let minX = Infinity;
-  let maxX = -Infinity;
-  let minY = Infinity;
-  let maxY = -Infinity;
-  let minZ = Infinity;
-  let maxZ = -Infinity;
-
-  for (const poly of polygons) {
-    const verts = poly.vertices;
-    if (!verts || verts.length < 3) continue;
-    for (let i = 1; i < verts.length - 1; i++) {
-      const p0 = verts[0];
-      const p1 = verts[i];
-      const p2 = verts[i + 1];
-      tris.push([p0, p1, p2]);
-      for (const p of [p0, p1, p2]) {
-        if (p[0] < minX) minX = p[0];
-        if (p[0] > maxX) maxX = p[0];
-        if (p[1] < minY) minY = p[1];
-        if (p[1] > maxY) maxY = p[1];
-        if (p[2] < minZ) minZ = p[2];
-        if (p[2] > maxZ) maxZ = p[2];
-      }
-    }
-  }
-
-  if (tris.length === 0) {
-    throw new Error('Impossibile compilare lo STL: nessun triangolo generato.');
-  }
-
-  const cx = (minX + maxX) / 2;
-  const cy = (minY + maxY) / 2;
-  const zShift = minZ;
-
+function writeTrianglesToBinaryStl(
+  tris: RawTri[],
+  shiftX: number,
+  shiftY: number,
+  shiftZ: number,
+  headerLabel: string
+): Buffer {
   const out = Buffer.alloc(84 + tris.length * 50);
-  out.write('STL Workbench Mobile Binary STL', 0, 'ascii');
+  out.write(headerLabel.slice(0, 79), 0, 'ascii');
   out.writeUInt32LE(tris.length, 80);
 
   let offset = 84;
-  let signedVolMm3 = 0;
-
-  for (const [rawA, rawB, rawC] of tris) {
-    const ax = rawA[0] - cx;
-    const ay = rawA[1] - cy;
-    const az = rawA[2] - zShift;
-    const bx = rawB[0] - cx;
-    const by = rawB[1] - cy;
-    const bz = rawB[2] - zShift;
-    const cxp = rawC[0] - cx;
-    const cyp = rawC[1] - cy;
-    const czp = rawC[2] - zShift;
+  for (const { a: rawA, b: rawB, c: rawC } of tris) {
+    const ax = rawA[0] - shiftX;
+    const ay = rawA[1] - shiftY;
+    const az = rawA[2] - shiftZ;
+    const bx = rawB[0] - shiftX;
+    const by = rawB[1] - shiftY;
+    const bz = rawB[2] - shiftZ;
+    const cxp = rawC[0] - shiftX;
+    const cyp = rawC[1] - shiftY;
+    const czp = rawC[2] - shiftZ;
 
     const ux = bx - ax;
     const uy = by - ay;
@@ -274,11 +708,6 @@ export function compileJscadToBinaryStlServerSide(code: string): CompiledStlResu
       nz /= nLen;
     }
 
-    const bcx = by * czp - bz * cyp;
-    const bcy = bz * cxp - bx * czp;
-    const bcz = bx * cyp - by * cxp;
-    signedVolMm3 += (ax * bcx + ay * bcy + az * bcz) / 6;
-
     out.writeFloatLE(nx, offset);
     out.writeFloatLE(ny, offset + 4);
     out.writeFloatLE(nz, offset + 8);
@@ -295,14 +724,126 @@ export function compileJscadToBinaryStlServerSide(code: string): CompiledStlResu
     offset += 50;
   }
 
+  return out;
+}
+
+/**
+ * Compiles @jscad/modeling v2 code (single solid OR multi-part array) into:
+ * - individual binary STL buffers per part (each centered in X/Y and placed flush on Z=0), AND
+ * - one combined binary STL with all parts arranged cleanly side-by-side on Z=0 (15 mm spacing).
+ */
+export function compileJscadMultiPartServerSide(code: string): CompiledMultiPartStlResult {
+  const extracted = executeBuildModelServerSide(code);
+  if (extracted.length === 0) {
+    throw new Error('Impossibile compilare lo STL: nessun solido generato.');
+  }
+
+  const gapMm = 15;
+  const partResults: Array<CompiledStlResult & { name: string }> = [];
+  const rawGeos: Array<{ name: string; geo: ReturnType<typeof triangulateGeom3> }> = [];
+
+  for (const item of extracted) {
+    const geo = triangulateGeom3(item.solid);
+    if (geo.tris.length === 0) continue;
+    rawGeos.push({ name: item.name, geo });
+
+    const cx = (geo.minX + geo.maxX) / 2;
+    const cy = (geo.minY + geo.maxY) / 2;
+    const buf = writeTrianglesToBinaryStl(
+      geo.tris,
+      cx,
+      cy,
+      geo.minZ,
+      `STL Workbench CAD - ${item.name}`
+    );
+
+    partResults.push({
+      name: item.name,
+      buffer: buf,
+      triangles: geo.tris.length,
+      widthMm: Number((geo.maxX - geo.minX).toFixed(2)),
+      depthMm: Number((geo.maxY - geo.minY).toFixed(2)),
+      heightMm: Number((geo.maxZ - geo.minZ).toFixed(2)),
+      volumeCm3: geo.volumeCm3,
+    });
+  }
+
+  if (partResults.length === 0) {
+    throw new Error('Impossibile compilare lo STL: nessun triangolo generato.');
+  }
+
+  if (partResults.length === 1) {
+    const only = partResults[0];
+    return {
+      combined: {
+        buffer: only.buffer,
+        triangles: only.triangles,
+        widthMm: only.widthMm,
+        depthMm: only.depthMm,
+        heightMm: only.heightMm,
+        volumeCm3: only.volumeCm3,
+      },
+      parts: partResults,
+    };
+  }
+
+  // Arrange multiple parts side-by-side along Y on Z=0 for the combined STL
+  const totalDepthY =
+    rawGeos.reduce((acc, p) => acc + (p.geo.maxY - p.geo.minY), 0) + gapMm * (rawGeos.length - 1);
+  let cursorY = -totalDepthY / 2;
+  const combinedTris: RawTri[] = [];
+  let maxWidthX = 0;
+  let maxHeightZ = 0;
+  let totalVolCm3 = 0;
+
+  for (const { geo } of rawGeos) {
+    const partW = geo.maxX - geo.minX;
+    const partD = geo.maxY - geo.minY;
+    const partH = geo.maxZ - geo.minZ;
+    const cx = (geo.minX + geo.maxX) / 2;
+    const targetMinY = cursorY;
+    const offsetY = targetMinY - geo.minY;
+
+    for (const t of geo.tris) {
+      combinedTris.push({
+        a: [t.a[0] - cx, t.a[1] + offsetY, t.a[2] - geo.minZ],
+        b: [t.b[0] - cx, t.b[1] + offsetY, t.b[2] - geo.minZ],
+        c: [t.c[0] - cx, t.c[1] + offsetY, t.c[2] - geo.minZ],
+      });
+    }
+
+    cursorY += partD + gapMm;
+    if (partW > maxWidthX) maxWidthX = partW;
+    if (partH > maxHeightZ) maxHeightZ = partH;
+    totalVolCm3 += geo.volumeCm3;
+  }
+
+  const combinedBuffer = writeTrianglesToBinaryStl(
+    combinedTris,
+    0,
+    0,
+    0,
+    'STL Workbench CAD Assembly Binary STL'
+  );
+
   return {
-    buffer: out,
-    triangles: tris.length,
-    widthMm: Number((maxX - minX).toFixed(2)),
-    depthMm: Number((maxY - minY).toFixed(2)),
-    heightMm: Number((maxZ - minZ).toFixed(2)),
-    volumeCm3: Number((Math.abs(signedVolMm3) / 1000).toFixed(2)),
+    combined: {
+      buffer: combinedBuffer,
+      triangles: combinedTris.length,
+      widthMm: Number(maxWidthX.toFixed(2)),
+      depthMm: Number(totalDepthY.toFixed(2)),
+      heightMm: Number(maxHeightZ.toFixed(2)),
+      volumeCm3: Number(totalVolCm3.toFixed(2)),
+    },
+    parts: partResults,
   };
+}
+
+/**
+ * Legacy helper kept for backward compatibility (returns combined binary STL).
+ */
+export function compileJscadToBinaryStlServerSide(code: string): CompiledStlResult {
+  return compileJscadMultiPartServerSide(code).combined;
 }
 
 export interface CadRequestPayload {
@@ -312,11 +853,120 @@ export interface CadRequestPayload {
   history: Array<{ role: 'user' | 'assistant'; message: string }>;
   currentCode?: string;
   refinementPrompt?: string;
+  qualityMode?: CadQualityMode;
   apiKeyOverride?: string;
+}
+
+const CAD_RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    designPlan: {
+      type: Type.STRING,
+      description:
+        'Piano geometrico compatto prima del codice: elenco delle parti (1 o più), orientamento assi (X, Y, Z), quote esatte in mm di ciascuna parte e strategia scelta (es. sezione 2D geom2 + extrudeLinear).',
+    },
+    explanation: {
+      type: Type.STRING,
+      description:
+        'Spiegazione tecnica chiara in italiano di come è stato modellato o modificato il pezzo, delle quote adottate e di eventuali conflitti/note rilevate.',
+    },
+    summaryDimensions: {
+      type: Type.STRING,
+      description:
+        'Riepilogo compatto delle dimensioni principali (es. "Base 328 × 300 × 34 mm + Coperchio 286 × 150 × 42 mm, 12 scanalature R12 mm").',
+    },
+    parameters: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          name: { type: Type.STRING },
+          label: { type: Type.STRING },
+          valueMm: { type: Type.NUMBER },
+        },
+        required: ['name', 'label', 'valueMm'],
+      },
+    },
+    code: {
+      type: Type.STRING,
+      description:
+        'Codice JavaScript puro contenente esclusivamente function buildModel(jscad) { ... } senza blocchi markdown.',
+    },
+  },
+  required: ['designPlan', 'explanation', 'summaryDimensions', 'parameters', 'code'],
+};
+
+async function callGeminiCadWithFallback(params: {
+  ai: GoogleGenAI;
+  parts: Array<{ inlineData: { data: string; mimeType: string } } | { text: string }>;
+  temperature: number;
+  qualityMode: CadQualityMode;
+  responseSchema: Record<string, unknown>;
+  systemInstruction: string;
+}): Promise<{ text: string; modelUsed: string }> {
+  const candidates =
+    params.qualityMode === 'fast'
+      ? Array.from(new Set([GEMINI_MODEL, 'gemini-2.5-flash']))
+      : Array.from(new Set([GEMINI_CAD_MODEL, 'gemini-2.5-pro', GEMINI_MODEL, 'gemini-2.5-flash']));
+
+  let lastError: unknown = null;
+
+  for (const modelName of candidates) {
+    try {
+      const thinkingBudget =
+        params.qualityMode === 'fast' ? 4096 : /pro/i.test(modelName) ? 8192 : 8192;
+
+      const config: Record<string, unknown> = {
+        systemInstruction: params.systemInstruction,
+        temperature: params.temperature,
+        responseMimeType: 'application/json',
+        responseSchema: params.responseSchema,
+      };
+
+      // Gemini 2.5 models support explicit thinkingBudget
+      if (/gemini-2\.5/i.test(modelName)) {
+        config.thinkingConfig = { thinkingBudget };
+      }
+
+      const response = await params.ai.models.generateContent({
+        model: modelName,
+        contents: [{ role: 'user', parts: params.parts }],
+        config: config as never,
+      });
+
+      if (!response.text) {
+        throw new Error(`Il modello ${modelName} ha restituito una risposta vuota.`);
+      }
+      return { text: response.text, modelUsed: modelName };
+    } catch (err) {
+      lastError = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const shouldFallback =
+        /not found|404|429|quota|rate limit|resource_exhausted|unsupported|not supported|overloaded|503/i.test(
+          msg
+        );
+      if (!shouldFallback || modelName === candidates[candidates.length - 1]) {
+        throw err;
+      }
+    }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error('Impossibile contattare Gemini per la generazione CAD.');
+}
+
+interface ParsedCadJson {
+  designPlan?: string;
+  explanation: string;
+  summaryDimensions: string;
+  parameters: Array<{ name: string; label: string; valueMm: number }>;
+  code: string;
 }
 
 export async function generateOrRefineCad(payload: CadRequestPayload) {
   const ai = getGeminiClient(payload.apiKeyOverride);
+  const qualityMode: CadQualityMode = payload.qualityMode || 'precision';
 
   const imageParts = payload.images.map((img) => ({
     inlineData: {
@@ -325,10 +975,10 @@ export async function generateOrRefineCad(payload: CadRequestPayload) {
     },
   }));
 
-  const measurementsText =
-    payload.measurements.length > 0
-      ? payload.measurements.map((m, idx) => `  ${idx + 1}. ${m.label}: ${m.valueMm} mm`).join('\n')
-      : '  (Nessuna misura esplicita inserita: stima quote realistiche in mm dall\'oggetto)';
+  const hasExplicitMeasures = payload.measurements.length > 0;
+  const measurementsText = hasExplicitMeasures
+    ? payload.measurements.map((m, idx) => `  ${idx + 1}. ${m.label}: ${m.valueMm} mm`).join('\n')
+    : '  (Nessuna quota aggiuntiva nel form: usa ESATTAMENTE le quote indicate nella descrizione tecnica e/o nei disegni allegati)';
 
   const historyText =
     payload.history.length > 0
@@ -340,8 +990,8 @@ export async function generateOrRefineCad(payload: CadRequestPayload) {
 
   const userPrompt = isRefinement
     ? `CONTESTO PEZZO TECNICO ORIGINALE:
-Descrizione iniziale: ${payload.description || 'Pezzo tecnico da foto'}
-Misure di riferimento iniziali:
+Descrizione iniziale: ${payload.description || 'Pezzo tecnico da foto/disegno'}
+Quote di riferimento aggiuntive:
 ${measurementsText}
 ${historyText}
 
@@ -353,123 +1003,343 @@ ${payload.currentCode}
 NUOVA RICHIESTA DI MODIFICA DELL'UTENTE:
 "${payload.refinementPrompt}"
 
-Aggiorna il codice \`buildModel(jscad)\` applicando esattamente la modifica richiesta senza perdere le altre caratteristiche del pezzo. Restituisci JSON valido.`
-    : `RICHIESTA GENERAZIONE PEZZO TECNICO / CAD DA FOTO E MISURE:
-Descrizione oggetto: ${payload.description || 'Analizza le foto allegate e ricostruisci la geometria meccanica funzionale.'}
+Aggiorna il codice \`buildModel(jscad)\` applicando esattamente la modifica richiesta senza perdere le altre caratteristiche o parti del pezzo. Restituisci JSON valido.`
+    : `RICHIESTA GENERAZIONE PEZZO TECNICO / CAD PARAMETRICO IN SCALA 1:1 (mm):
+Immagini allegate: ${payload.images.length > 0 ? `${payload.images.length} immagine/i di riferimento` : 'Nessuna immagine (specifica puramente testuale)'}
 
-MISURE REALI OBBLIGATORIE (in millimetri):
+SPECIFICA TECNICA / DESCRIZIONE DELL'UTENTE:
+${payload.description || 'Analizza le foto/disegni allegati e ricostruisci fedelmente la geometria meccanica funzionale.'}
+
+QUOTE DI RIFERIMENTO AGGIUNTIVE (in millimetri):
 ${measurementsText}
 
-Analizza le foto allegate e le misure fornite, ricostruisci il pezzo come solido parametrico pulito in @jscad/modeling v2 in scala 1:1 (mm), appoggiato a Z=0. Restituisci JSON valido.`;
+Analizza con estrema cura tutte le quote, il numero di scanalature/fori/parti e l'eventuale disegno tecnico allegato.
+- Se sono richieste più parti separate (es. Base + Coperchio), restituisci un array \`[{ name, solid }, ...]\` con ciascuna parte appoggiata a \`Z = 0\`.
+- Per profili estrusi o scanalature longitudinali, costruisci la sezione 2D (\`geom2\`) ed estrudila con \`extrudeLinear\`.
+- Verifica mentalmente gli assi dopo ogni rotazione e assicurati che le dimensioni X × Y × Z reali corrispondano al millimetro.
+Restituisci JSON valido.`;
 
-  const responseSchema = {
-    type: Type.OBJECT,
-    properties: {
-      explanation: {
-        type: Type.STRING,
-        description: 'Spiegazione tecnica sintetica in italiano di come è stato modellato o modificato il pezzo e delle quote adottate.',
-      },
-      summaryDimensions: {
-        type: Type.STRING,
-        description: 'Riepilogo compatto delle dimensioni principali (es. "Staffa a L 60 × 40 × 35 mm, spessore 4 mm, 2 fori Ø6 mm").',
-      },
-      parameters: {
-        type: Type.ARRAY,
-        items: {
-          type: Type.OBJECT,
-          properties: {
-            name: { type: Type.STRING },
-            label: { type: Type.STRING },
-            valueMm: { type: Type.NUMBER },
-          },
-          required: ['name', 'label', 'valueMm'],
-        },
-      },
-      code: {
-        type: Type.STRING,
-        description: 'Codice JavaScript puro contenente esclusivamente function buildModel(jscad) { ... } senza blocchi markdown.',
-      },
-    },
-    required: ['explanation', 'summaryDimensions', 'parameters', 'code'],
-  };
-
-  let response = await ai.models.generateContent({
-    model: GEMINI_MODEL,
-    contents: [
-      {
-        role: 'user',
-        parts: [...imageParts, { text: userPrompt }],
-      },
-    ],
-    config: {
-      systemInstruction: JSCAD_SYSTEM_INSTRUCTION,
-      temperature: 0.15,
-      responseMimeType: 'application/json',
-      responseSchema,
-    },
+  const callResult = await callGeminiCadWithFallback({
+    ai,
+    parts: [...imageParts, { text: userPrompt }],
+    temperature: 0.15,
+    qualityMode,
+    responseSchema: CAD_RESPONSE_SCHEMA,
+    systemInstruction: JSCAD_SYSTEM_INSTRUCTION,
   });
 
-  if (!response.text) {
-    throw new Error('Gemini non ha restituito alcun contenuto per il modello CAD.');
+  let modelUsed = callResult.modelUsed;
+  let parsed = JSON.parse(callResult.text) as ParsedCadJson;
+  parsed.code = cleanJsCode(parsed.code);
+
+  const validationCtx: ValidationContext = {
+    description: payload.description,
+    measurements: payload.measurements,
+    refinementPrompt: payload.refinementPrompt,
+    summaryDimensions: parsed.summaryDimensions,
+    parameters: parsed.parameters,
+  };
+
+  let validation = validateJscadServerSide(parsed.code, validationCtx);
+  let repairAttempts = 0;
+  const maxRepairs = 2;
+
+  while (!validation.ok && repairAttempts < maxRepairs) {
+    repairAttempts++;
+
+    const measuredSummary =
+      validation.parts.length > 0
+        ? validation.parts
+            .map(
+              (p) =>
+                `- Parte "${p.name}": ${p.widthMm} × ${p.depthMm} × ${p.heightMm} mm (Z: ${p.minZ}..${p.maxZ} mm), ${p.triangles} triangoli, volume ${p.volumeCm3} cm³, gusci=${p.shellCount}, gusci fluttuanti=${p.floatingShells}`
+            )
+            .join('\n')
+        : '(Nessuna geometria valida compilata)';
+
+    const repairPrompt = `${userPrompt}
+
+ATTENZIONE — VERIFICA GEOMETRICA SERVER-SIDE FALLITA (tentativo di correzione ${repairAttempts}/${maxRepairs}):
+PROBLEMI RILEVATI:
+${validation.issues.map((issue, idx) => `${idx + 1}. ${issue}`).join('\n')}
+
+MISURE REALI MISURATE SULLA MESH APPENA GENERATA:
+${measuredSummary}
+
+CODICE PRECEDENTE DA CORREGGERE:
+\`\`\`js
+${parsed.code}
+\`\`\`
+
+Correggi TUTTI i problemi sopra elencati (verifica sezione 2D + extrudeLinear, assi dopo rotateX/Y/Z, quote esatte in mm, parti separate come array [{ name, solid }] appoggiate a Z=0, nessuna parte sospesa nel vuoto) e restituisci il JSON completo corretto.`;
+
+    const repairCall = await callGeminiCadWithFallback({
+      ai,
+      parts: [...imageParts, { text: repairPrompt }],
+      temperature: 0.1,
+      qualityMode,
+      responseSchema: CAD_RESPONSE_SCHEMA,
+      systemInstruction: JSCAD_SYSTEM_INSTRUCTION,
+    });
+
+    modelUsed = repairCall.modelUsed;
+    parsed = JSON.parse(repairCall.text) as ParsedCadJson;
+    parsed.code = cleanJsCode(parsed.code);
+    validationCtx.summaryDimensions = parsed.summaryDimensions;
+    validationCtx.parameters = parsed.parameters;
+    validation = validateJscadServerSide(parsed.code, validationCtx);
   }
 
-  let parsed = JSON.parse(response.text) as {
+  // If runtime execution itself still fails after repairs, throw a clear error
+  if (validation.hardError || validation.parts.length === 0) {
+    throw new Error(
+      `Errore nella geometria CAD generata dopo ${repairAttempts} tentativi di correzione: ${
+        validation.hardError || validation.issues.join(' | ')
+      }`
+    );
+  }
+
+  // If the solid compiled cleanly but soft semantic issues remain, expose them transparently as warnings
+  const allWarnings = [...validation.issues, ...validation.warnings];
+
+  return {
+    ...parsed,
+    modelUsed,
+    repairAttempts,
+    partsMetrics: validation.parts,
+    validationWarnings: allWarnings,
+  };
+}
+
+export interface CadVisualCheckPayload {
+  snapshotBase64: string;
+  images: UploadedImageBuffer[];
+  description: string;
+  measurements: Array<{ label: string; valueMm: number }>;
+  currentCode: string;
+  qualityMode?: CadQualityMode;
+  apiKeyOverride?: string;
+}
+
+const VISUAL_CHECK_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    matchesSpec: {
+      type: Type.BOOLEAN,
+      description: 'True se lo screenshot 3D corrisponde fedelmente alle specifiche tecniche e ai disegni originali senza difetti evidenti.',
+    },
+    visualFindings: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: 'Elenco sintetico dei dettagli verificati o dei difetti visivi riscontrati nel modello 3D (es. scanalature mancanti, orientamento errato, maniglie sproporzionate, sponde mancanti).',
+    },
+    designPlan: {
+      type: Type.STRING,
+      description: 'Se matchesSpec è false, piano di correzione geometrica; altrimenti breve conferma.',
+    },
+    explanation: {
+      type: Type.STRING,
+      description: 'Spiegazione tecnica in italiano dell’esito della verifica visiva e delle eventuali correzioni applicate.',
+    },
+    summaryDimensions: {
+      type: Type.STRING,
+      description: 'Riepilogo compatto delle dimensioni principali.',
+    },
+    parameters: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          name: { type: Type.STRING },
+          label: { type: Type.STRING },
+          valueMm: { type: Type.NUMBER },
+        },
+        required: ['name', 'label', 'valueMm'],
+      },
+    },
+    code: {
+      type: Type.STRING,
+      description: 'Se matchesSpec è false, codice JavaScript corretto function buildModel(jscad) { ... }. Se matchesSpec è true, restituisci stringa vuota "".',
+    },
+  },
+  required: [
+    'matchesSpec',
+    'visualFindings',
+    'designPlan',
+    'explanation',
+    'summaryDimensions',
+    'parameters',
+    'code',
+  ],
+};
+
+/**
+ * Sends a rendered 3D viewer snapshot + original reference drawings/spec + current JSCAD code
+ * to Gemini Vision so it can visually verify the generated model and auto-correct flaws.
+ */
+export async function visualCheckAndRefineCad(payload: CadVisualCheckPayload) {
+  const ai = getGeminiClient(payload.apiKeyOverride);
+  const qualityMode: CadQualityMode = payload.qualityMode || 'precision';
+
+  const cleanSnapshot = payload.snapshotBase64.replace(/^data:image\/\w+;base64,/, '');
+  if (cleanSnapshot.length < 100) {
+    throw new Error('Impossibile catturare lo screenshot 3D dal viewer per la verifica visiva.');
+  }
+
+  const currentValidation = validateJscadServerSide(payload.currentCode, {
+    description: payload.description,
+    measurements: payload.measurements,
+  });
+
+  const measuredSummary =
+    currentValidation.parts.length > 0
+      ? currentValidation.parts
+          .map(
+            (p) =>
+              `- Parte "${p.name}": ${p.widthMm} × ${p.depthMm} × ${p.heightMm} mm, ${p.triangles} triangoli, volume ${p.volumeCm3} cm³`
+          )
+          .join('\n')
+      : '(Impossibile misurare la mesh attuale)';
+
+  const parts: Array<{ inlineData: { data: string; mimeType: string } } | { text: string }> = [
+    {
+      inlineData: {
+        data: cleanSnapshot,
+        mimeType: 'image/png',
+      },
+    },
+    ...payload.images.map((img) => ({
+      inlineData: {
+        data: img.buffer.toString('base64'),
+        mimeType: img.mimeType || 'image/jpeg',
+      },
+    })),
+  ];
+
+  const measuresText =
+    payload.measurements.length > 0
+      ? payload.measurements.map((m, i) => `  ${i + 1}. ${m.label}: ${m.valueMm} mm`).join('\n')
+      : '  (Usa le quote dalla descrizione tecnica)';
+
+  const prompt = `VERIFICA VISIVA DI QUALITÀ CAD 3D:
+La PRIMA immagine allegata è lo screenshot reale del modello 3D generato sul piatto di stampa nel viewer.
+${payload.images.length > 0 ? `Le successive ${payload.images.length} immagini sono i disegni tecnici / foto di riferimento dell'utente.` : ''}
+
+SPECIFICA ORIGINALE DELL'UTENTE:
+${payload.description || '(Vedi immagini di riferimento)'}
+
+QUOTE AGGIUNTIVE:
+${measuresText}
+
+MISURE REALI MISURATE SULLA MESH ATTUALE:
+${measuredSummary}
+
+CODICE @jscad/modeling ATTUALE:
+\`\`\`js
+${payload.currentCode}
+\`\`\`
+
+ISPEZIONA VISIVAMENTE LO SCREENSHOT 3D (prima immagine) e confrontalo punto per punto con la specifica:
+1. Ci sono tutte le parti richieste (es. Base + Coperchio separati, nessuno sospeso nel vuoto)?
+2. Tutte le lavorazioni (scanalature, numero esatto di canali, sponde di guida, maniglie, fori, smussi) sono visibili e orientate correttamente?
+3. Le proporzioni e dimensioni X × Y × Z misurate corrispondono alla specifica?
+
+Se il modello è già accurato e fedele, imposta \`matchesSpec: true\` e \`code: ""\`.
+Se rilevi qualsiasi difetto visivo o geometrico, imposta \`matchesSpec: false\` e fornisci in \`code\` la versione corretta di \`buildModel(jscad)\`.`;
+
+  parts.push({ text: prompt });
+
+  const callResult = await callGeminiCadWithFallback({
+    ai,
+    parts,
+    temperature: 0.12,
+    qualityMode,
+    responseSchema: VISUAL_CHECK_SCHEMA,
+    systemInstruction: JSCAD_SYSTEM_INSTRUCTION,
+  });
+
+  const parsed = JSON.parse(callResult.text) as {
+    matchesSpec: boolean;
+    visualFindings: string[];
+    designPlan: string;
     explanation: string;
     summaryDimensions: string;
     parameters: Array<{ name: string; label: string; valueMm: number }>;
     code: string;
   };
 
-  parsed.code = parsed.code
-    .replace(/^```(?:javascript|js|ts)?\s*/i, '')
-    .replace(/\s*```$/i, '')
-    .trim();
-
-  // Server-side validation with automatic 1-shot repair if JSCAD throws an error
-  const check = validateJscadServerSide(parsed.code);
-  if (!check.ok) {
-    const repairPrompt = `${userPrompt}
-
-ATTENZIONE: Il codice precedente ha generato il seguente errore di esecuzione in @jscad/modeling v2:
-ERRORE: ${check.error}
-
-CODICE ERRATO:
-\`\`\`js
-${parsed.code}
-\`\`\`
-
-Correggi immediatamente l'errore (verifica i nomi dei parametri di @jscad/modeling v2, i limiti di roundRadius, l'assenza di geom2/geom3 misti e che buildModel restituisca un geom3 valido) e restituisci il JSON corretto.`;
-
-    response = await ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: [
-        {
-          role: 'user',
-          parts: [...imageParts, { text: repairPrompt }],
-        },
-      ],
-      config: {
-        systemInstruction: JSCAD_SYSTEM_INSTRUCTION,
-        temperature: 0.1,
-        responseMimeType: 'application/json',
-        responseSchema,
-      },
-    });
-
-    if (response.text) {
-      parsed = JSON.parse(response.text);
-      parsed.code = parsed.code
-        .replace(/^```(?:javascript|js|ts)?\s*/i, '')
-        .replace(/\s*```$/i, '')
-        .trim();
-      const secondCheck = validateJscadServerSide(parsed.code);
-      if (!secondCheck.ok) {
-        throw new Error(`Errore nella geometria CAD generata: ${secondCheck.error}`);
-      }
-    }
+  if (parsed.matchesSpec || !parsed.code.trim()) {
+    return {
+      matchesSpec: true,
+      visualFindings: parsed.visualFindings || [],
+      explanation: parsed.explanation,
+      summaryDimensions: parsed.summaryDimensions,
+      parameters: parsed.parameters || [],
+      code: payload.currentCode,
+      modelUsed: callResult.modelUsed,
+      partsMetrics: currentValidation.parts,
+      validationWarnings: [...currentValidation.issues, ...currentValidation.warnings],
+    };
   }
 
-  return parsed;
+  let fixedCode = cleanJsCode(parsed.code);
+  let check = validateJscadServerSide(fixedCode, {
+    description: payload.description,
+    measurements: payload.measurements,
+    summaryDimensions: parsed.summaryDimensions,
+    parameters: parsed.parameters,
+  });
+
+  if (!check.ok && (check.hardError || check.parts.length === 0)) {
+    // 1-shot syntax/runtime repair if visual-fix code failed to compile
+    const repairCall = await callGeminiCadWithFallback({
+      ai,
+      parts: [
+        ...parts.slice(0, -1),
+        {
+          text: `${prompt}\n\nIl codice corretto generato ha prodotto questo errore:\n${check.issues.join('\n')}\n\nCODICE ERRATO:\n\`\`\`js\n${fixedCode}\n\`\`\`\nCorreggi l'errore e restituisci il JSON valido.`,
+        },
+      ],
+      temperature: 0.1,
+      qualityMode,
+      responseSchema: VISUAL_CHECK_SCHEMA,
+      systemInstruction: JSCAD_SYSTEM_INSTRUCTION,
+    });
+    const repaired = JSON.parse(repairCall.text) as typeof parsed;
+    fixedCode = cleanJsCode(repaired.code || fixedCode);
+    check = validateJscadServerSide(fixedCode, {
+      description: payload.description,
+      measurements: payload.measurements,
+      summaryDimensions: repaired.summaryDimensions,
+      parameters: repaired.parameters,
+    });
+    if (check.hardError || check.parts.length === 0) {
+      throw new Error(`La correzione visiva ha generato un errore geometrico: ${check.hardError || check.issues[0]}`);
+    }
+    return {
+      matchesSpec: false,
+      visualFindings: repaired.visualFindings || parsed.visualFindings || [],
+      explanation: repaired.explanation || parsed.explanation,
+      summaryDimensions: repaired.summaryDimensions || parsed.summaryDimensions,
+      parameters: repaired.parameters || parsed.parameters || [],
+      code: fixedCode,
+      modelUsed: repairCall.modelUsed,
+      partsMetrics: check.parts,
+      validationWarnings: [...check.issues, ...check.warnings],
+    };
+  }
+
+  return {
+    matchesSpec: false,
+    visualFindings: parsed.visualFindings || [],
+    explanation: parsed.explanation,
+    summaryDimensions: parsed.summaryDimensions,
+    parameters: parsed.parameters || [],
+    code: fixedCode,
+    modelUsed: callResult.modelUsed,
+    partsMetrics: check.parts,
+    validationWarnings: [...check.issues, ...check.warnings],
+  };
 }
 
 export interface PrintOptimizeRequestPayload {
@@ -748,7 +1618,6 @@ STRICT REQUIREMENTS:
     } catch (err) {
       lastError = err;
       const msg = err instanceof Error ? err.message : String(err);
-      // Only fall back to another model if the model isn't found / not supported
       const isModelUnavailable =
         /not found|404|unsupported|not supported|permission|modality|invalid argument/i.test(msg);
       if (!isModelUnavailable) {

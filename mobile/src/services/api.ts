@@ -148,6 +148,7 @@ export async function generateOrRefineCadMobile(
     history: Array<{ role: 'user' | 'assistant'; message: string }>;
     currentCode?: string;
     refinementPrompt?: string;
+    qualityMode?: 'precision' | 'fast';
   }
 ): Promise<CadResponsePayload> {
   const formData = new FormData();
@@ -157,6 +158,7 @@ export async function generateOrRefineCadMobile(
   formData.append('description', params.description);
   formData.append('measurements', JSON.stringify(params.measurements));
   formData.append('history', JSON.stringify(params.history));
+  if (params.qualityMode) formData.append('qualityMode', params.qualityMode);
   if (params.currentCode) formData.append('currentCode', params.currentCode);
   if (params.refinementPrompt) formData.append('refinementPrompt', params.refinementPrompt);
 
