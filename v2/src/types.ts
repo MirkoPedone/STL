@@ -70,6 +70,7 @@ export interface ChatTurnRecord {
   text: string;
   timestamp: number;
   imageNames?: string[];
+  imageUrls?: string[];
   clarification?: {
     question: string;
     reason?: string;

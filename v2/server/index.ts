@@ -12,6 +12,7 @@ import {
 import {
   createProject,
   deleteProject,
+  getProjectDir,
   getVersionDir,
   listProjects,
   loadProject,
@@ -67,6 +68,30 @@ app.get('/api/projects/:id', (req, res) => {
   res.json(rec);
 });
 
+// 3b. Update project title or target bed dimensions
+app.patch('/api/projects/:id', (req, res) => {
+  const rec = loadProject(req.params.id);
+  if (!rec) {
+    res.status(404).json({ error: 'Progetto non trovato.' });
+    return;
+  }
+  if (typeof req.body?.title === 'string' && req.body.title.trim()) {
+    rec.title = req.body.title.trim().slice(0, 90);
+  }
+  if (
+    req.body?.bedMm &&
+    Number.isFinite(Number(req.body.bedMm.x)) &&
+    Number.isFinite(Number(req.body.bedMm.y))
+  ) {
+    rec.bedMm = {
+      x: Math.max(80, Math.min(1000, Number(req.body.bedMm.x))),
+      y: Math.max(80, Math.min(1000, Number(req.body.bedMm.y))),
+    };
+  }
+  saveProject(rec);
+  res.json(rec);
+});
+
 // 4. Delete project
 app.delete('/api/projects/:id', (req, res) => {
   const ok = deleteProject(req.params.id);
@@ -110,6 +135,23 @@ app.get('/api/projects/:id/v:version/:fileName', (req, res) => {
   res.sendFile(fullPath);
 });
 
+// 5b. Serve uploaded project reference images safely (for persistent chat thumbnails on refresh)
+app.get('/api/projects/:id/refs/:fileName', (req, res) => {
+  const safeFile = path.basename(req.params.fileName);
+  const refsDir = path.resolve(getProjectDir(req.params.id), 'refs');
+  const fullPath = path.resolve(refsDir, safeFile);
+  if (!fullPath.startsWith(refsDir + path.sep) || !fs.existsSync(fullPath)) {
+    res.status(404).json({ error: 'Immagine non trovata.' });
+    return;
+  }
+  const ext = path.extname(safeFile).toLowerCase();
+  res.setHeader(
+    'Content-Type',
+    ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg'
+  );
+  res.sendFile(fullPath);
+});
+
 // 6. Run Agentic CAD Turn with NDJSON live event streaming
 app.post('/api/agent/run', upload.array('photos', 4), async (req, res) => {
   const message = String(req.body?.message || '').trim();
@@ -138,8 +180,10 @@ app.post('/api/agent/run', upload.array('photos', 4), async (req, res) => {
     project.bedMm = { x: bedX, y: bedY };
   }
 
+  let savedImageUrls: string[] = [];
   if (uploadedImages.length > 0) {
-    saveUploadedReferenceImages(project.id, uploadedImages);
+    const savedRefs = saveUploadedReferenceImages(project.id, uploadedImages);
+    savedImageUrls = savedRefs.map((r) => r.url);
   }
 
   res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
@@ -164,6 +208,7 @@ app.post('/api/agent/run', upload.array('photos', 4), async (req, res) => {
       project,
       userMessage: message || 'Analizza le immagini allegate e modella il pezzo CAD in scala reale.',
       newImages: uploadedImages,
+      newImageUrls: savedImageUrls,
       apiKeyOverride: geminiKeyOverride,
       maxSteps,
       signal: abortCtrl.signal,

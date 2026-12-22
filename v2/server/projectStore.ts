@@ -74,6 +74,7 @@ export interface ChatTurnRecord {
   text: string;
   timestamp: number;
   imageNames?: string[];
+  imageUrls?: string[];
   clarification?: {
     question: string;
     reason?: string;
@@ -215,10 +216,10 @@ export function deleteProject(projectId: string): boolean {
 export function saveUploadedReferenceImages(
   projectId: string,
   images: Array<{ buffer: Buffer; originalName: string; mimeType: string }>
-): Array<{ fileName: string; filePath: string; mimeType: string }> {
+): Array<{ fileName: string; filePath: string; mimeType: string; url: string }> {
   const refDir = path.join(getProjectDir(projectId), 'refs');
   fs.mkdirSync(refDir, { recursive: true });
-  const saved: Array<{ fileName: string; filePath: string; mimeType: string }> = [];
+  const saved: Array<{ fileName: string; filePath: string; mimeType: string; url: string }> = [];
   for (let i = 0; i < images.length; i++) {
     const img = images[i];
     const ext = path.extname(img.originalName) || '.jpg';
@@ -227,7 +228,12 @@ export function saveUploadedReferenceImages(
     const fileName = `${Date.now()}_${i}_${safeBase}${ext}`;
     const filePath = path.join(refDir, fileName);
     fs.writeFileSync(filePath, img.buffer);
-    saved.push({ fileName, filePath, mimeType: img.mimeType || 'image/jpeg' });
+    saved.push({
+      fileName,
+      filePath,
+      mimeType: img.mimeType || 'image/jpeg',
+      url: `/api/projects/${encodeURIComponent(projectId)}/refs/${encodeURIComponent(fileName)}`,
+    });
   }
   return saved;
 }

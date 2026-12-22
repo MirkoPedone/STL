@@ -52,6 +52,20 @@ export async function fetchProjectApi(projectId: string): Promise<ProjectRecord>
   return data as ProjectRecord;
 }
 
+export async function updateProjectMetaApi(
+  projectId: string,
+  patch: { title?: string; bedMm?: { x: number; y: number } }
+): Promise<ProjectRecord> {
+  const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}`, {
+    method: 'PATCH',
+    headers: buildHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(patch),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data?.error || 'Impossibile aggiornare il progetto.');
+  return data as ProjectRecord;
+}
+
 export async function deleteProjectApi(projectId: string): Promise<void> {
   await fetch(`/api/projects/${encodeURIComponent(projectId)}`, { method: 'DELETE' });
 }

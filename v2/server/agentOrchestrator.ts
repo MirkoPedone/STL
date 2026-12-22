@@ -142,6 +142,7 @@ export interface RunAgentTurnParams {
   project: ProjectRecord;
   userMessage: string;
   newImages: Array<{ buffer: Buffer; originalName: string; mimeType: string }>;
+  newImageUrls?: string[];
   apiKeyOverride?: string;
   maxSteps?: number;
   signal?: AbortSignal;
@@ -149,7 +150,7 @@ export interface RunAgentTurnParams {
 }
 
 export async function runCadAgentTurn(params: RunAgentTurnParams): Promise<ProjectRecord> {
-  const { project, userMessage, newImages, apiKeyOverride, signal, onEvent } = params;
+  const { project, userMessage, newImages, newImageUrls, apiKeyOverride, signal, onEvent } = params;
   const maxSteps = Math.min(10, Math.max(4, params.maxSteps ?? 8));
   const ai = getGeminiClient(apiKeyOverride);
 
@@ -179,6 +180,7 @@ export async function runCadAgentTurn(params: RunAgentTurnParams): Promise<Proje
     text: userMessage,
     timestamp: Date.now(),
     imageNames: newImages.map((i) => i.originalName),
+    imageUrls: newImageUrls && newImageUrls.length > 0 ? newImageUrls : undefined,
   });
   saveProject(project);
 
