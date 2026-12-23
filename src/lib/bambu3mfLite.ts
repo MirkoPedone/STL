@@ -14,6 +14,9 @@ function escapeXml(str: string): string {
 }
 
 function makeUuid(seed: number): string {
+  if (typeof globalThis.crypto?.randomUUID === 'function') {
+    return globalThis.crypto.randomUUID();
+  }
   const hex = (n: number, len: number) =>
     Math.abs(n).toString(16).padStart(len, '0').slice(0, len);
   const t = Date.now() & 0xffffffff;
@@ -28,12 +31,13 @@ function sanitizeSlug(raw: string): string {
     raw
       .trim()
       .replace(/[^a-zA-Z0-9_-]+/g, '_')
-      .replace(/^_+|_+$/g, '') || 'progetto_cad_v2'
+      .replace(/^_+|_+$/g, '') || 'progetto_formalab'
   );
 }
 
 function buildSubObjectModelXml(
   geometry: THREE.BufferGeometry,
+  subObjectId: number,
   objectUuid: string
 ): { xml: string; faceCount: number; minZ: number } {
   const nonIndexed = geometry.index ? geometry.toNonIndexed() : geometry;
@@ -72,7 +76,7 @@ function buildSubObjectModelXml(
   const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" requiredextensions="p">
  <resources>
-  <object id="1" p:UUID="${objectUuid}" type="model">
+  <object id="${subObjectId}" p:UUID="${objectUuid}" type="model">
    <mesh>
     <vertices>
 ${vertLines.join('\n')}
@@ -138,32 +142,35 @@ export async function exportMultiPlate3mf(
   const loader = new STLLoader();
   const meshCache = new Map<
     string,
-    { partModelPath: string; faceCount: number; minZ: number }
+    { subObjectId: number; partModelPath: string; faceCount: number; minZ: number }
   >();
   const zipEntries: Record<string, Uint8Array> = {};
   const modelRelsEntries: string[] = [];
 
-  // Load each unique STL once and embed as /3D/Objects/object_N.model
+  // Load each unique STL once and embed as /3D/Objects/object_N.model with a GLOBALLY UNIQUE object id!
   let uniqueObjCounter = 0;
   for (const plate of targetPlates) {
     for (const inst of plate.items) {
-      if (meshCache.has(inst.partMeta.stlUrl)) continue;
+      const cacheKey = `${inst.partMeta.name}::${inst.partMeta.stlUrl}`;
+      if (meshCache.has(cacheKey)) continue;
       const res = await fetch(inst.partMeta.stlUrl);
       if (!res.ok) continue;
       const buf = await res.arrayBuffer();
       const geom = loader.parse(buf);
       uniqueObjCounter++;
-      const subPath = `/3D/Objects/object_${uniqueObjCounter}.model`;
-      const zipPath = `3D/Objects/object_${uniqueObjCounter}.model`;
-      const subUuid = makeUuid(uniqueObjCounter * 17 + 1);
-      const { xml, faceCount, minZ } = buildSubObjectModelXml(geom, subUuid);
+      const subObjectId = uniqueObjCounter;
+      const subPath = `/3D/Objects/object_${subObjectId}.model`;
+      const zipPath = `3D/Objects/object_${subObjectId}.model`;
+      const subUuid = makeUuid(subObjectId * 17 + 1);
+      const { xml, faceCount, minZ } = buildSubObjectModelXml(geom, subObjectId, subUuid);
       geom.dispose();
 
       zipEntries[zipPath] = strToU8(xml);
       modelRelsEntries.push(
-        ` <Relationship Target="${subPath}" Id="rel-${uniqueObjCounter}" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>`
+        ` <Relationship Target="${subPath}" Id="rel-${subObjectId}" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>`
       );
-      meshCache.set(inst.partMeta.stlUrl, {
+      meshCache.set(cacheKey, {
+        subObjectId,
         partModelPath: subPath,
         faceCount,
         minZ,
@@ -182,7 +189,8 @@ export async function exportMultiPlate3mf(
   // Bambu Studio arranges multi-plate world coordinates along +X with (bedX + 40) spacing
   const bambuPlateStrideX = plan.bedMm.x + 40;
 
-  let nextRootObjId = 2;
+  // Keep root wrapper object IDs strictly disjoint from sub-object IDs (1..uniqueObjCounter)
+  let nextRootObjId = uniqueObjCounter + 100;
   let identifyCounter = 1;
 
   targetPlates.forEach((plate, plateIdx) => {
@@ -192,7 +200,8 @@ export async function exportMultiPlate3mf(
     const plateBboxObjects: Array<{ id: number; name: string; layer_height: number }> = [];
 
     for (const inst of plate.items) {
-      const cached = meshCache.get(inst.partMeta.stlUrl);
+      const cacheKey = `${inst.partMeta.name}::${inst.partMeta.stlUrl}`;
+      const cached = meshCache.get(cacheKey);
       if (!cached) continue;
 
       const rootObjId = nextRootObjId++;
@@ -211,7 +220,7 @@ export async function exportMultiPlate3mf(
 
       rootResourceObjects.push(`  <object id="${rootObjId}" p:UUID="${rootObjUuid}" type="model">
    <components>
-    <component p:path="${cached.partModelPath}" objectid="1" p:UUID="${compUuid}" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>
+    <component p:path="${cached.partModelPath}" objectid="${cached.subObjectId}" p:UUID="${compUuid}" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>
    </components>
   </object>`);
 
@@ -222,7 +231,7 @@ export async function exportMultiPlate3mf(
       modelSettingsObjects.push(`  <object id="${rootObjId}">
     <metadata key="name" value="${safeName}"/>
     <metadata key="extruder" value="1"/>
-    <part id="1" subtype="normal_part">
+    <part id="${cached.subObjectId}" subtype="normal_part">
       <metadata key="name" value="${safeName}"/>
       <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>
       <metadata key="source_file" value="${safeName}.stl"/>
@@ -263,7 +272,7 @@ ${plateInstancesXml.join('\n')}
   });
 
   const todayIso = new Date().toISOString().slice(0, 10);
-  const safeTitle = escapeXml(projectTitle || 'STL_Workbench_v2');
+  const safeTitle = escapeXml(projectTitle || 'FormaLab');
 
   zipEntries['[Content_Types].xml'] = strToU8(`<?xml version="1.0" encoding="UTF-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
@@ -293,7 +302,7 @@ ${modelRelsEntries.join('\n')}
  <metadata name="Title">${safeTitle}</metadata>
  <metadata name="CreationDate">${todayIso}</metadata>
  <metadata name="ModificationDate">${todayIso}</metadata>
- <metadata name="Description">Generato con STL Workbench v2 (${targetPlates.length} piatti)</metadata>
+ <metadata name="Description">Generato con FormaLab (${targetPlates.length} piatti)</metadata>
  <resources>
 ${rootResourceObjects.join('\n')}
  </resources>

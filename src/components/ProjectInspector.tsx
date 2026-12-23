@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -54,6 +54,115 @@ interface ProjectInspectorProps {
   agentRunning: boolean;
 }
 
+interface VersionTimelineRow {
+  ver: ProjectVersionSummary;
+  rowIndex: number;
+  parentVersion: number | null;
+  parentRowIndex: number | null;
+  lane: number;
+  parentLane: number | null;
+  isBranchStart: boolean;
+  /** Lanes that need a continuous vertical pass-through line in this row */
+  passThroughLanes: number[];
+  /** True if a line should continue downward from this node on its own lane */
+  continuesDown: boolean;
+  /** Child branches spawning out of this node to other lanes (curves downward) */
+  spawningChildLanes: number[];
+}
+
+const TIMELINE_LANE_COLORS = ['#38bdf8', '#fbbf24', '#c084fc', '#4ade80', '#f472b6'];
+
+function buildVersionTimeline(versions: ProjectVersionSummary[]): {
+  rows: VersionTimelineRow[];
+  laneCount: number;
+} {
+  const indexByVer = new Map<number, number>();
+  versions.forEach((v, idx) => indexByVer.set(v.version, idx));
+
+  const parentOf: Array<number | null> = versions.map((v, i) => {
+    if (
+      typeof v.parentVersion === 'number' &&
+      v.parentVersion < v.version &&
+      indexByVer.has(v.parentVersion)
+    ) {
+      return v.parentVersion;
+    }
+    return i > 0 ? versions[i - 1].version : null;
+  });
+
+  // Assign lanes: first child inherits parent's lane (straight vertical line);
+  // additional children (branches) open a new parallel lane.
+  const laneOf: number[] = new Array(versions.length).fill(0);
+  const usedFirstChild = new Set<number>();
+  let nextLane = 1;
+
+  for (let i = 0; i < versions.length; i++) {
+    const pVer = parentOf[i];
+    if (pVer === null) {
+      laneOf[i] = 0;
+      continue;
+    }
+    const pIdx = indexByVer.get(pVer)!;
+    if (!usedFirstChild.has(pIdx)) {
+      usedFirstChild.add(pIdx);
+      laneOf[i] = laneOf[pIdx];
+    } else {
+      laneOf[i] = nextLane++;
+    }
+  }
+
+  // Track which child rows belong to each parent row
+  const childrenOf: number[][] = versions.map(() => []);
+  for (let i = 0; i < versions.length; i++) {
+    const pVer = parentOf[i];
+    if (pVer !== null) {
+      childrenOf[indexByVer.get(pVer)!].push(i);
+    }
+  }
+
+  // For each row, compute edges passing through (parentRow < row < childRow)
+  const rows: VersionTimelineRow[] = versions.map((ver, i) => {
+    const pVer = parentOf[i];
+    const pIdx = pVer !== null ? indexByVer.get(pVer)! : null;
+    const lane = laneOf[i];
+    const pLane = pIdx !== null ? laneOf[pIdx] : null;
+    const isBranchStart = pLane !== null && pLane !== lane;
+
+    const passThrough = new Set<number>();
+    for (let childIdx = 0; childIdx < versions.length; childIdx++) {
+      const cpVer = parentOf[childIdx];
+      if (cpVer === null) continue;
+      const cpIdx = indexByVer.get(cpVer)!;
+      if (cpIdx < i && i < childIdx) {
+        // Edge runs vertically along child's lane between parent row and child row
+        passThrough.add(laneOf[childIdx]);
+      }
+    }
+
+    const myChildren = childrenOf[i];
+    const continuesDown = myChildren.some((cIdx) => laneOf[cIdx] === lane);
+    const spawningChildLanes = Array.from(
+      new Set(myChildren.map((cIdx) => laneOf[cIdx]).filter((cl) => cl !== lane))
+    );
+
+    return {
+      ver,
+      rowIndex: i,
+      parentVersion: pVer,
+      parentRowIndex: pIdx,
+      lane,
+      parentLane: pLane,
+      isBranchStart,
+      passThroughLanes: Array.from(passThrough),
+      continuesDown,
+      spawningChildLanes,
+    };
+  });
+
+  const laneCount = Math.max(1, ...laneOf.map((l) => l + 1));
+  return { rows, laneCount };
+}
+
 function formatVersionTime(ts: number): string {
   if (!ts) return '';
   try {
@@ -94,10 +203,19 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
   const [editableCode, setEditableCode] = useState(version?.code || '');
   const [exportingKey, setExportingKey] = useState<string | null>(null);
   const [codeCopied, setCodeCopied] = useState(false);
+  const activeVersionRowRef = useRef<HTMLLIElement | null>(null);
 
   useEffect(() => {
     setEditableCode(version?.code || '');
   }, [version?.code, version?.version]);
+
+  // Keep the active version node automatically scrolled into view in the timeline
+  useEffect(() => {
+    activeVersionRowRef.current?.scrollIntoView({
+      block: 'nearest',
+      behavior: 'smooth',
+    });
+  }, [project?.id, version?.version, project?.versions.length]);
 
   if (!project || !version) {
     return (
@@ -120,6 +238,10 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
   const totalCopies = plan?.totalCopies ?? 0;
   const isOlderVersion =
     latestVersionNumber !== null && version.version !== latestVersionNumber;
+  const { rows: timelineRows, laneCount } = buildVersionTimeline(project.versions);
+  const laneStep = 13;
+  const graphWidth = Math.max(18, laneCount * laneStep + 8);
+  const laneX = (l: number) => 9 + l * laneStep;
 
   const oversizedParts = Array.from(
     new Set(
@@ -197,32 +319,140 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
           </span>
         </div>
 
-        <div className="version-timeline-chips" role="tablist" aria-label="Versioni del progetto">
-          {project.versions.map((v) => {
-            const active = v.version === version.version;
-            const branched =
-              typeof v.parentVersion === 'number' && v.parentVersion !== v.version - 1;
-            return (
-              <button
-                key={v.version}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                className={`ver-chip ${active ? 'active' : ''}`}
-                onClick={() => onSelectVersion(v.version)}
-                title={
-                  v.note
-                    ? `v${v.version}${v.parentVersion ? ` (da v${v.parentVersion})` : ''}: ${v.note}`
-                    : `Versione v${v.version}`
-                }
-              >
-                <span>v{v.version}</span>
-                {branched && (
-                  <span className="ver-branch-tag">↱v{v.parentVersion}</span>
-                )}
-              </button>
-            );
-          })}
+        <div className="version-timeline-scroll scroller-thin">
+          <ol className="vtimeline-list" aria-label="Linea temporale delle versioni">
+            {timelineRows.map((row) => {
+              const v = row.ver;
+              const isActive = v.version === version.version;
+              const isLatest = latestVersionNumber === v.version;
+              const nodeColor =
+                TIMELINE_LANE_COLORS[row.lane % TIMELINE_LANE_COLORS.length];
+              const cx = laneX(row.lane);
+
+              return (
+                <li
+                  key={v.version}
+                  ref={isActive ? activeVersionRowRef : undefined}
+                  className="vtimeline-row"
+                >
+                  <button
+                    type="button"
+                    className={`vtimeline-btn ${isActive ? 'is-active' : ''}`}
+                    aria-current={isActive ? 'step' : undefined}
+                    onClick={() => onSelectVersion(v.version)}
+                    title={
+                      v.note
+                        ? `v${v.version}${row.parentVersion ? ` (da v${row.parentVersion})` : ''}: ${v.note}`
+                        : `Versione v${v.version}`
+                    }
+                  >
+                    <svg
+                      className="vtimeline-graph"
+                      width={graphWidth}
+                      height={30}
+                      viewBox={`0 0 ${graphWidth} 30`}
+                      aria-hidden="true"
+                    >
+                      {/* Pass-through vertical lines for parallel branches */}
+                      {row.passThroughLanes.map((pl) => (
+                        <line
+                          key={`pt_${pl}`}
+                          x1={laneX(pl)}
+                          y1={0}
+                          x2={laneX(pl)}
+                          y2={30}
+                          stroke={TIMELINE_LANE_COLORS[pl % TIMELINE_LANE_COLORS.length]}
+                          strokeWidth={1.6}
+                          opacity={0.55}
+                        />
+                      ))}
+
+                      {/* Incoming vertical line from above on this lane */}
+                      {row.parentRowIndex !== null && (
+                        <line
+                          x1={cx}
+                          y1={0}
+                          x2={cx}
+                          y2={15}
+                          stroke={nodeColor}
+                          strokeWidth={1.8}
+                          opacity={0.8}
+                        />
+                      )}
+
+                      {/* Outgoing vertical line downward on this lane */}
+                      {row.continuesDown && (
+                        <line
+                          x1={cx}
+                          y1={15}
+                          x2={cx}
+                          y2={30}
+                          stroke={nodeColor}
+                          strokeWidth={1.8}
+                          opacity={0.8}
+                        />
+                      )}
+
+                      {/* Smooth fork curves for branches spawned from this version */}
+                      {row.spawningChildLanes.map((cl) => {
+                        const targetX = laneX(cl);
+                        const branchColor =
+                          TIMELINE_LANE_COLORS[cl % TIMELINE_LANE_COLORS.length];
+                        return (
+                          <path
+                            key={`fork_${cl}`}
+                            d={`M ${cx} 15 C ${cx} 24, ${targetX} 20, ${targetX} 30`}
+                            fill="none"
+                            stroke={branchColor}
+                            strokeWidth={1.7}
+                            opacity={0.85}
+                          />
+                        );
+                      })}
+
+                      {/* Version node dot */}
+                      <circle
+                        cx={cx}
+                        cy={15}
+                        r={isActive ? 4.4 : 3.5}
+                        fill={
+                          isActive
+                            ? isOlderVersion
+                              ? '#fbbf24'
+                              : '#38bdf8'
+                            : isLatest
+                            ? '#4ade80'
+                            : nodeColor
+                        }
+                        stroke="#161f2f"
+                        strokeWidth={1.6}
+                      />
+                    </svg>
+
+                    <span className="vtree-ver">v{v.version}</span>
+                    {row.isBranchStart && row.parentVersion && (
+                      <span
+                        className="vtimeline-from-pill"
+                        title={`Diramata da v${row.parentVersion}`}
+                      >
+                        ↱v{row.parentVersion}
+                      </span>
+                    )}
+                    <span className="vtree-note">
+                      {v.note || `${v.parts.length} ${v.parts.length === 1 ? 'parte' : 'parti'}`}
+                    </span>
+                    {isLatest ? (
+                      <span className="vtree-latest-tag">ultima</span>
+                    ) : (
+                      v.createdAt > 0 && (
+                        <span className="vtree-time">{formatVersionTime(v.createdAt)}</span>
+                      )
+                    )}
+                  </button>
+                </li>
+              );
+            })}
+          </ol>
         </div>
 
         <div className="version-active-meta">

@@ -323,6 +323,7 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
   inputLatestRef.current = input;
 
   const [attached, setAttached] = useState<AttachedFile[]>([]);
+  const [pendingUserText, setPendingUserText] = useState<string | null>(null);
   const [dragOverComposer, setDragOverComposer] = useState(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -344,6 +345,13 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
 
   const projectSelectId = useId();
   const promptInputId = useId();
+
+  // Clear optimistic pending user message once run finishes
+  useEffect(() => {
+    if (!running) {
+      setPendingUserText(null);
+    }
+  }, [running]);
 
   // Reset rename / delete confirmations when project changes
   useEffect(() => {
@@ -559,6 +567,7 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
       stashedDraftRef.current = '';
     }
     setShowScrollBottom(false);
+    setPendingUserText(text || (filesToSend.length > 0 ? '[Immagini allegate]' : null));
     onSendMessage(text, filesToSend);
   };
 
@@ -982,6 +991,18 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
               );
             })}
 
+          {/* Optimistic user turn immediately visible while AI is thinking */}
+          {running && pendingUserText && (
+            <div className="msg-card msg-user msg-optimistic">
+              <div className="msg-header">
+                <User size={13} aria-hidden="true" />
+                <span>Tu</span>
+                <span className="msg-time">ora</span>
+              </div>
+              <p className="msg-body">{pendingUserText}</p>
+            </div>
+          )}
+
           {/* Live Antigravity-Style Stepper during active run */}
           {running && (
             <AgentStepper
@@ -1038,7 +1059,20 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
           }
         }}
       >
-        <div className="composer-card">
+        <div className={`composer-card ${running ? 'is-thinking' : ''}`}>
+          {running && (
+            <div className="composer-thinking-banner" role="status" aria-live="polite">
+              <span className="thinking-dots" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </span>
+              <span className="composer-thinking-label">
+                {liveStatus || 'L’AI sta pensando...'}
+              </span>
+            </div>
+          )}
+
           {viewedVersion !== null &&
             latestVersionNumber !== null &&
             viewedVersion !== latestVersionNumber && (
@@ -1114,7 +1148,9 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
             className="composer-textarea-clean scroller-thin"
             rows={2}
             placeholder={
-              project && project.currentVersion > 0
+              running
+                ? 'L’AI sta ragionando e compilando il modello 3D...'
+                : project && project.currentVersion > 0
                 ? 'Chiedi una modifica (↑/↓ cronologia & bozze · Cmd+V per incollare immagini)...'
                 : 'Descrivi il pezzo in mm o incolla un disegno (↑/↓ recupera testi e bozze)...'
             }

@@ -1,8 +1,10 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import { GoogleGenAI, ThinkingLevel, type Content, type Part } from '@google/genai';
 import {
   V2_ROOT,
+  getVersionDir,
   loadProjectReferenceImages,
   saveProject,
   type AgentToolTraceItem,
@@ -50,6 +52,11 @@ const AGENT_SYSTEM_INSTRUCTION = `Sei un ingegnere CAD meccanico senior autonomo
 Unità di misura SEMPRE in millimetri (1 unità = 1 mm, Z verticale verso l'alto).
 
 IL TUO WORKFLOW OBBLIGATORIO (come un vero ingegnere CAD):
+0. **MODIFICHE INCREMENTALI / CHIRURGICHE (REGOLA CRITICA quando esiste una versione di partenza \`vX\`)**:
+   - Se nel prompt è fornito \`CODICE build123d DI PARTENZA (Versione vX)\`, **DEVI partire da quel codice Python esatto** e modificarlo **solo nei punti richiesti** dal nuovo messaggio dell'utente.
+   - **NON riscrivere mai il modello da zero** e **NON dimenticare o rimuovere** feature, quote, scanalature, maniglie, sponde, fori, smussi, giochi di accoppiamento o parti già introdotte nelle versioni precedenti (a meno che l'utente non chieda espressamente di eliminarle).
+   - Mantieni invariati i nomi delle chiavi delle parti nel dizionario \`build_parts()\` se non ti è stato chiesto di rinominarle o dividerle.
+   - Osserva attentamente la **scheda a 4 viste della versione attuale \`vX\`** (se allegata) per capire esattamente cosa sta vedendo l'utente prima di applicare la modifica.
 1. **ANALISI E CHIARIMENTI**:
    - Leggi attentamente la richiesta e osserva eventuali immagini/tavole tecniche allegate.
    - Se la richiesta contiene un CONFLITTO GRAVE (es. due varianti complete diverse incollate insieme nello stesso testo, come due dimensioni di tagliapalle in conflitto) oppure mancano misure essenziali non deducibili, chiama SUBITO \`ask_user_clarification\` con 2–3 opzioni chiare invece di tirare a indovinare!
@@ -95,7 +102,7 @@ IL TUO WORKFLOW OBBLIGATORIO (come un vero ingegnere CAD):
      - Verifica nella Pianta XY (pannello 2) proporzioni e simmetria!
    - Se noti QUALSIASI difetto geometrico, visivo o dimensionale, correggi il codice Python con \`compile_build123d\`, ri-ispeziona e ri-renderizza finché tutto è perfetto!
 6. **CONSEGNA (\`finish_and_deliver\`)**:
-   - Solo quando compilazione B-Rep, metrologia e verifica visiva sulle 4 viste sono tutte OK, chiama \`finish_and_deliver\` con un riepilogo chiaro in italiano, i parametri chiave e consigli pratici per la stampa FDM.`;
+   - Solo quando compilazione B-Rep, metrologia e verifica visiva sulle 4 viste sono tutte OK, chiama \`finish_and_deliver\` con un riepilogo chiaro in italiano (indicando esattamente cosa è cambiato rispetto a \`vX\` e cosa è rimasto invariato), l'elenco completo e aggiornato dei parametri chiave e consigli pratici per la stampa FDM.`;
 
 function getGeminiClient(apiKeyOverride?: string): GoogleGenAI {
   const apiKey = apiKeyOverride?.trim() || process.env.GEMINI_API_KEY?.trim();
@@ -195,20 +202,95 @@ export async function runCadAgentTurn(params: RunAgentTurnParams): Promise<Proje
   });
   saveProject(project);
 
-  // Build initial multimodal prompt including persistent reference images & prior code/conversation summary
+  // Build initial multimodal prompt with labeled reference images + current version 4-view render
   const allRefImages = loadProjectReferenceImages(project.id);
-  const initialParts: Part[] = allRefImages.map((img) => ({
-    inlineData: {
-      data: img.buffer.toString('base64'),
-      mimeType: img.mimeType || 'image/jpeg',
-    },
-  }));
+  const initialParts: Part[] = [];
 
-  const priorTurns = project.messages.slice(0, -1).slice(-8);
+  if (allRefImages.length > 0) {
+    initialParts.push({
+      text: `[IMMAGINI DI RIFERIMENTO ORIGINALI ALLEGATE DALL'UTENTE (${allRefImages.length})]`,
+    });
+    for (const img of allRefImages) {
+      initialParts.push({
+        inlineData: {
+          data: img.buffer.toString('base64'),
+          mimeType: img.mimeType || 'image/jpeg',
+        },
+      });
+    }
+  }
+
+  // Also attach the current 4-view render of baseVersionRecord so the agent SEES the exact current model!
+  let attachedCurrentRender = false;
+  if (baseVersionRecord?.renderUrl) {
+    const renderFileName = path.basename(baseVersionRecord.renderUrl);
+    const renderPath = path.join(getVersionDir(project.id, baseVersionRecord.version), renderFileName);
+    if (fs.existsSync(renderPath)) {
+      try {
+        const renderBuf = fs.readFileSync(renderPath);
+        initialParts.push({
+          text: `[SCHEDA 4 VISTE ATTUALE — STATO CORRENTE DELLA VERSIONE v${baseVersionRecord.version} PRIMA DELLA MODIFICA]`,
+        });
+        initialParts.push({
+          inlineData: {
+            data: renderBuf.toString('base64'),
+            mimeType: 'image/png',
+          },
+        });
+        attachedCurrentRender = true;
+      } catch {
+        // ignore unreadable render file
+      }
+    }
+  }
+
+  // Keep full initial user spec (#1) + last 16 messages so original requirements NEVER drop out of context
+  const allPriorMessages = project.messages.slice(0, -1);
+  const recentTurns = allPriorMessages.slice(-16);
+  const firstUserMsg = allPriorMessages.find((m) => m.role === 'user');
+  const includePinnedFirst =
+    Boolean(firstUserMsg) && !recentTurns.some((m) => m.id === firstUserMsg?.id);
+
+  const formatTurnLine = (m: ProjectRecord['messages'][number], idxLabel: string) => {
+    const verTag = m.version ? ` [→ v${m.version}]` : '';
+    const trimmed = m.text.length > 900 ? `${m.text.slice(0, 900)}…` : m.text;
+    return `${idxLabel} [${m.role.toUpperCase()}${verTag}]: ${trimmed}`;
+  };
+
+  const historyLines: string[] = [];
+  if (includePinnedFirst && firstUserMsg) {
+    historyLines.push(formatTurnLine(firstUserMsg, '- [SPECIFICA INIZIALE #1]'));
+    historyLines.push('- [...turni intermedi omessi, vedi storico versioni sotto...]');
+  }
+  recentTurns.forEach((m, i) => {
+    historyLines.push(formatTurnLine(m, `- #${i + 1}`));
+  });
+
   const historyBlock =
-    priorTurns.length > 0
-      ? `\nCRONOLOGIA CONVERSAZIONE PRECEDENTE:\n${priorTurns
-          .map((m) => `- [${m.role.toUpperCase()}]: ${m.text}`)
+    historyLines.length > 0
+      ? `\nCRONOLOGIA CONVERSAZIONE PRECEDENTE:\n${historyLines.join('\n')}\n`
+      : '';
+
+  // Compact changelog of ALL versions (v1..vN) so the agent remembers every prior modification
+  const versionsChangelogBlock =
+    project.versions.length > 0
+      ? `\nSTORICO VERSIONI DEL PROGETTO (${project.versions.length} versioni):\n${project.versions
+          .map((v) => {
+            const parentTag = v.parentVersion ? ` (da v${v.parentVersion})` : '';
+            const activeTag = baseVersionRecord?.version === v.version ? ' ◀ BASE ATTUALE' : '';
+            const partsStr = v.parts
+              .map((p) => `${p.name} ${p.widthMm}×${p.depthMm}×${p.heightMm}mm`)
+              .join(', ');
+            const noteStr = v.note ? ` — "${v.note.slice(0, 140)}"` : '';
+            return `- v${v.version}${parentTag}${activeTag}: ${partsStr || 'nessuna parte'}${noteStr}`;
+          })
+          .join('\n')}\n`
+      : '';
+
+  const paramsBlock =
+    project.parameters.length > 0
+      ? `\nPARAMETRI CHIAVE CONSOLIDATI FINORA:\n${project.parameters
+          .map((p) => `- ${p.label}: ${p.valueMm} mm`)
           .join('\n')}\n`
       : '';
 
@@ -216,19 +298,25 @@ export async function runCadAgentTurn(params: RunAgentTurnParams): Promise<Proje
     ? `\nCODICE build123d DI PARTENZA (Versione v${baseVersionRecord.version}${
         branchedFromOlder
           ? ` — NOTA CRITICA: l'utente è tornato indietro alla versione v${baseVersionRecord.version} per riprendere da questo punto! Ignora eventuali modifiche introdotte in versioni successive e applica la nuova richiesta partendo ESATTAMENTE dal codice di v${baseVersionRecord.version} qui sotto!`
-          : ''
+          : ' — MODIFICA INCREMENTALE: parti ESATTAMENTE da questo codice, applica SOLO le modifiche richieste dall’utente e preserva tutte le altre quote, feature e parti esistenti!'
       }):\n\`\`\`python\n${baseVersionRecord.code}\n\`\`\`\nParti in v${baseVersionRecord.version}: ${baseVersionRecord.parts
         .map((p) => `${p.name} (${p.widthMm}×${p.depthMm}×${p.heightMm} mm)`)
         .join(', ')}\n`
     : '';
 
   const initialPrompt = `PIATTO STAMPANTE TARGET: ${project.bedMm.x} × ${project.bedMm.y} mm
-IMMAGINI DI RIFERIMENTO ALLEGATE: ${allRefImages.length}
-${historyBlock}${currentCodeBlock}
+IMMAGINI DI RIFERIMENTO ORIGINALI: ${allRefImages.length} | SCHEDA 4 VISTE ATTUALE ALLEGATA: ${
+    attachedCurrentRender ? `SÌ (v${baseVersionRecord?.version})` : 'NO'
+  }
+${versionsChangelogBlock}${paramsBlock}${historyBlock}${currentCodeBlock}
 NUOVO MESSAGGIO DELL'UTENTE:
 ${userMessage}
 
-Procedi seguendo rigorosamente il workflow ingegneristico (chiarisci solo se c'è un vero conflitto o ambiguità grave, altrimenti modella in build123d → ispeziona metrologia → renderizza 4 viste e verifica visivamente → consegna con finish_and_deliver).`;
+Procedi seguendo rigorosamente il workflow ingegneristico (${
+    baseVersionRecord?.code
+      ? `modifica chirurgica del codice di v${baseVersionRecord.version} preservando tutto ciò che non è stato chiesto di cambiare → `
+      : ''
+  }compile_build123d → inspect_printability_and_fit → render_inspection_sheet e verifica visiva → finish_and_deliver).`;
 
   initialParts.push({ text: initialPrompt });
 
