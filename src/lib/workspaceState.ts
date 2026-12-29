@@ -1,3 +1,4 @@
+import type { FilamentChoice } from '../types';
 import type { MultiPlatePlan } from './platePacker';
 
 const SESSION_KEY = 'stl-workbench-v2:session:v1';
@@ -10,6 +11,7 @@ export interface GlobalSessionPrefs {
   /** True when user explicitly chose blank "Nuovo progetto" (so refresh stays on blank draft) */
   explicitNewDraft: boolean;
   defaultBedMm: { x: number; y: number };
+  defaultFilament: FilamentChoice;
 }
 
 export interface WorkspaceLayoutPrefs {
@@ -22,6 +24,7 @@ export interface WorkspaceLayoutPrefs {
 export interface PerProjectUiState {
   version: number;
   bedMm: { x: number; y: number };
+  filament?: FilamentChoice;
   activePlateId: number | 'all';
   platePlan: MultiPlatePlan | null;
   chatScrollTop: number;
@@ -97,6 +100,10 @@ export function loadGlobalSession(): GlobalSessionPrefs {
       typeof saved.defaultBedMm.y === 'number'
         ? saved.defaultBedMm
         : { x: 256, y: 256 },
+    defaultFilament:
+      typeof saved?.defaultFilament === 'string'
+        ? (saved.defaultFilament as FilamentChoice)
+        : 'auto',
   };
 }
 

@@ -2,6 +2,12 @@ import { strToU8, zipSync } from 'fflate';
 import * as THREE from 'three';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import { STLExporter } from 'three/examples/jsm/exporters/STLExporter.js';
+import type {
+  FilamentChoice,
+  InspectionReport,
+  PrintProfileRecommendation,
+} from '../types';
+import { resolveEffectivePrintSettings } from './filamentProfiles';
 import type { BuildPlateLayout, MultiPlatePlan } from './platePacker';
 
 function escapeXml(str: string): string {
@@ -120,15 +126,23 @@ function triggerDownload(bytes: Uint8Array, fileName: string, mimeType: string):
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
+export interface Export3mfOptions {
+  filamentChoice?: FilamentChoice;
+  aiProfile?: PrintProfileRecommendation | null;
+  inspection?: InspectionReport | null;
+}
+
 /**
  * Exports a Bambu Studio-compatible multi-plate (or single-plate) .3MF archive
- * with exact per-plate positions, Z rotations, and Metadata/model_settings.config `<plate>` blocks.
+ * with exact per-plate positions, Z rotations, per-object slicing overrides
+ * (walls, infill, supports, brim, layer height), and Metadata/model_settings.config `<plate>` blocks.
  */
 export async function exportMultiPlate3mf(
   projectTitle: string,
   plan: MultiPlatePlan,
-  onlyPlateId?: number
-): Promise<{ plateCount: number; itemCount: number; fileName: string }> {
+  onlyPlateId?: number,
+  options?: Export3mfOptions
+): Promise<{ plateCount: number; itemCount: number; fileName: string; material: string }> {
   const targetPlates = (
     onlyPlateId
       ? plan.plates.filter((p) => p.plateId === onlyPlateId)
@@ -189,6 +203,13 @@ export async function exportMultiPlate3mf(
   // Bambu Studio arranges multi-plate world coordinates along +X with (bedX + 40) spacing
   const bambuPlateStrideX = plan.bedMm.x + 40;
 
+  const filamentChoice: FilamentChoice = options?.filamentChoice ?? 'auto';
+  const globalEff = resolveEffectivePrintSettings({
+    filamentChoice,
+    aiProfile: options?.aiProfile,
+    bedMm: plan.bedMm,
+  });
+
   // Keep root wrapper object IDs strictly disjoint from sub-object IDs (1..uniqueObjCounter)
   let nextRootObjId = uniqueObjCounter + 100;
   let identifyCounter = 1;
@@ -203,6 +224,15 @@ export async function exportMultiPlate3mf(
       const cacheKey = `${inst.partMeta.name}::${inst.partMeta.stlUrl}`;
       const cached = meshCache.get(cacheKey);
       if (!cached) continue;
+
+      const partInsp =
+        options?.inspection?.parts?.find((p) => p.name === inst.partName) ?? null;
+      const eff = resolveEffectivePrintSettings({
+        filamentChoice,
+        aiProfile: options?.aiProfile,
+        bedMm: plan.bedMm,
+        partInspection: partInsp,
+      });
 
       const rootObjId = nextRootObjId++;
       const rootObjUuid = makeUuid(rootObjId * 31 + 2);
@@ -231,6 +261,13 @@ export async function exportMultiPlate3mf(
       modelSettingsObjects.push(`  <object id="${rootObjId}">
     <metadata key="name" value="${safeName}"/>
     <metadata key="extruder" value="1"/>
+    <metadata key="layer_height" value="${eff.layerHeightMm}"/>
+    <metadata key="wall_loops" value="${eff.wallLoops}"/>
+    <metadata key="sparse_infill_density" value="${eff.infillPercent}%"/>
+    <metadata key="sparse_infill_pattern" value="${eff.infillPattern}"/>
+    <metadata key="enable_support" value="${eff.enableSupport ? '1' : '0'}"/>
+    <metadata key="support_type" value="${eff.supportType}"/>
+    <metadata key="brim_type" value="${eff.brimType}"/>
     <part id="${cached.subObjectId}" subtype="normal_part">
       <metadata key="name" value="${safeName}"/>
       <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>
@@ -255,7 +292,7 @@ export async function exportMultiPlate3mf(
       plateBboxObjects.push({
         id: rootObjId,
         name: inst.copyIndex > 1 ? `${inst.partName}_${inst.copyIndex}` : inst.partName,
-        layer_height: 0.2,
+        layer_height: eff.layerHeightMm,
       });
     }
 
@@ -302,7 +339,7 @@ ${modelRelsEntries.join('\n')}
  <metadata name="Title">${safeTitle}</metadata>
  <metadata name="CreationDate">${todayIso}</metadata>
  <metadata name="ModificationDate">${todayIso}</metadata>
- <metadata name="Description">Generato con FormaLab (${targetPlates.length} piatti)</metadata>
+ <metadata name="Description">Generato con FormaLab (${targetPlates.length} piatti · ${globalEff.material} · ${globalEff.layerHeightMm}mm · ${globalEff.wallLoops} pareti · ${globalEff.infillPercent}% ${globalEff.infillPattern})</metadata>
  <resources>
 ${rootResourceObjects.join('\n')}
  </resources>
@@ -340,6 +377,7 @@ ${assembleItemsXml.join('\n')}
     plateCount: targetPlates.length,
     itemCount: identifyCounter - 1,
     fileName,
+    material: globalEff.material,
   };
 }
 

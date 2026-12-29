@@ -1,5 +1,6 @@
 import type {
   AgentStreamEvent,
+  FilamentChoice,
   ProjectListItem,
   ProjectRecord,
   ServerStatusV2,
@@ -54,7 +55,7 @@ export async function fetchProjectApi(projectId: string): Promise<ProjectRecord>
 
 export async function updateProjectMetaApi(
   projectId: string,
-  patch: { title?: string; bedMm?: { x: number; y: number } }
+  patch: { title?: string; bedMm?: { x: number; y: number }; filament?: FilamentChoice }
 ): Promise<ProjectRecord> {
   const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}`, {
     method: 'PATCH',
@@ -94,6 +95,7 @@ export async function streamAgentRunApi(
     files: File[];
     bedX: number;
     bedY: number;
+    filament?: FilamentChoice;
     baseVersion?: number;
     maxSteps?: number;
   },
@@ -105,6 +107,7 @@ export async function streamAgentRunApi(
   formData.append('message', params.message);
   formData.append('bedX', String(params.bedX));
   formData.append('bedY', String(params.bedY));
+  if (params.filament) formData.append('filament', params.filament);
   if (params.baseVersion) formData.append('baseVersion', String(params.baseVersion));
   if (params.maxSteps) formData.append('maxSteps', String(params.maxSteps));
   for (const f of params.files) {

@@ -16,12 +16,17 @@ import {
   RotateCw,
   Trash2,
 } from 'lucide-react';
+import type { FilamentChoice, PrintProfileRecommendation } from '../types';
+import {
+  FILAMENT_OPTIONS,
+  estimateMaterialWeightGrams,
+  resolveEffectivePrintSettings,
+} from '../lib/filamentProfiles';
 import type {
   BuildPlateLayout,
   MultiPlatePlan,
   PlatePartInstance,
 } from '../lib/platePacker';
-import { estimatePrintWeightGrams } from '../lib/workspaceState';
 
 const PART_COLORS = [0x38bdf8, 0xfb923c, 0x4ade80, 0xc084fc, 0xf472b6, 0xfacc15];
 
@@ -43,6 +48,9 @@ interface CadViewport3DProps {
   onSelectInstance: (instanceId: string | null) => void;
   bedMm: { x: number; y: number };
   onChangeBed: (next: { x: number; y: number }) => void;
+  filament: FilamentChoice;
+  onChangeFilament: (next: FilamentChoice) => void;
+  aiPrintProfile?: PrintProfileRecommendation | null;
   onAutoArrange: () => void;
   onAddEmptyPlate: () => void;
   onRotateInstance: (instanceId: string) => void;
@@ -234,6 +242,9 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
   onSelectInstance,
   bedMm,
   onChangeBed,
+  filament,
+  onChangeFilament,
+  aiPrintProfile,
   onAutoArrange,
   onAddEmptyPlate,
   onRotateInstance,
@@ -264,6 +275,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
   const [activeView, setActiveView] = useState<CameraViewAngle>('iso');
 
   const bedSelectId = useId();
+  const filamentSelectId = useId();
   const movePlateSelectId = useId();
 
   const plates: BuildPlateLayout[] = plan?.plates ?? [
@@ -293,7 +305,16 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     (sum, inst) => sum + (inst.partMeta.volumeCm3 || 0),
     0
   );
-  const weightEst = estimatePrintWeightGrams(totalVolumeCm3);
+  const effPrint = resolveEffectivePrintSettings({
+    filamentChoice: filament,
+    aiProfile: aiPrintProfile,
+    bedMm,
+  });
+  const weightEst = estimateMaterialWeightGrams(
+    totalVolumeCm3,
+    effPrint.material,
+    effPrint.infillPercent
+  );
 
   const frameCameraOn = (target: number | 'all', angle: CameraViewAngle = activeView) => {
     const cam = cameraRef.current;
@@ -702,6 +723,25 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
               </option>
             ))}
           </select>
+
+          <label htmlFor={filamentSelectId} className="toolbar-label">
+            Filamento:
+          </label>
+          <select
+            id={filamentSelectId}
+            className="toolbar-select"
+            value={filament}
+            onChange={(e) => onChangeFilament(e.target.value as FilamentChoice)}
+            title="Scegli il filamento oppure lascia Auto per farlo consigliare dall’AI"
+          >
+            {FILAMENT_OPTIONS.map((f) => (
+              <option key={f.id} value={f.id}>
+                {f.id === 'auto' && aiPrintProfile?.recommendedFilament
+                  ? `Auto (AI: ${aiPrintProfile.recommendedFilament})`
+                  : f.label}
+              </option>
+            ))}
+          </select>
         </div>
 
         <div className="toolbar-group">
@@ -835,8 +875,10 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
             <span className="hud-sep">·</span>
             <span>{totalVolumeCm3.toFixed(0)} cm³</span>
             <span className="hud-sep">·</span>
-            <span title={`Stima stampa FDM ~25% infill (${weightEst.solidPlaGrams} g se 100% pieno)`}>
-              ~{weightEst.practicalPlaGrams} g PLA
+            <span
+              title={`Stima stampa FDM ~${effPrint.infillPercent}% infill in ${effPrint.material} (${weightEst.solidGrams} g se 100% pieno)`}
+            >
+              ~{weightEst.practicalGrams} g {effPrint.material}
             </span>
           </div>
         )}

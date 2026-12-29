@@ -41,7 +41,8 @@ function deriveCadStepperPhases(
 
   const clarifSteps = byTool('ask_user_clarification');
   const stdSteps = byTool('lookup_standard_engineering');
-  const compileSteps = byTool('compile_build123d');
+  const traceSteps = byTool('trace_image_to_3d');
+  const compileSteps = [...traceSteps, ...byTool('compile_build123d')];
   const inspectSteps = byTool('inspect_printability_and_fit');
   const renderSteps = byTool('render_inspection_sheet');
   const deliverSteps = byTool('finish_and_deliver');
@@ -94,7 +95,7 @@ function deriveCadStepperPhases(
   }
   phases.push({
     id: 'compile',
-    title: 'Modellazione B-Rep (build123d)',
+    title: traceSteps.length > 0 ? 'Vettorializzazione immagine → 3D' : 'Modellazione B-Rep (build123d)',
     status: p2Status,
     detail: lastCompile?.message,
     durationMs: lastCompile?.durationMs,

@@ -7,9 +7,12 @@ import {
   V2_ROOT,
   buildFileUrl,
   getVersionDir,
+  loadProjectReferenceImages,
   type CadParameterItem,
   type CompiledPartMeta,
+  type FilamentMaterial,
   type InspectionReport,
+  type PrintProfileRecommendation,
 } from './projectStore.ts';
 
 const execFileAsync = promisify(execFile);
@@ -116,6 +119,68 @@ export const AGENT_TOOL_DECLARATIONS: FunctionDeclaration[] = [
     },
   },
   {
+    name: 'trace_image_to_3d',
+    description:
+      'Vettorializza fedelmente un’immagine 2D allegata dall’utente (silhouette, logo, sagoma, stencil, icona, disegno ad alto contrasto) tramite tracciamento vettoriale (potrace + Shapely + build123d) e la estrude in un solido 3D watertight (.STL + .STEP) pronto per la stampa FDM. USALO SEMPRE al posto di compile_build123d quando l’utente chiede di trasformare un’immagine/sagoma/logo in un modello 3D piatto o in rilievo!',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        image_index: {
+          type: Type.INTEGER,
+          description:
+            'Indice 1-based dell’immagine di riferimento allegata da tracciare (es. 1 per la prima, 2 per la seconda). Se omesso, usa l’immagine più recente.',
+        },
+        part_name: {
+          type: Type.STRING,
+          description: 'Nome pulito della parte esportata (es. "Moto_Naked", "Logo_Officina").',
+        },
+        width_mm: {
+          type: Type.NUMBER,
+          description:
+            'Larghezza target X in mm (es. 165 per un piatto 180×180 mm). Le proporzioni originali dell’immagine vengono preservate automaticamente.',
+        },
+        max_depth_mm: {
+          type: Type.NUMBER,
+          description:
+            'Opzionale: profondità massima Y in mm per garantire che il modello non superi il piatto.',
+        },
+        thickness_mm: {
+          type: Type.NUMBER,
+          description: 'Spessore totale di estrusione lungo Z in mm (es. 2.0).',
+        },
+        mode: {
+          type: Type.STRING,
+          description:
+            'Modalità stampa: "connected" (default, sagoma traforata in un unico pezzo robusto con micro-ponticelli automatici per collegare isole interne), "relief" (base piena sagomata + disegno in rilievo sopra), oppure "raw" (mantiene eventuali isole separate).',
+        },
+        base_thickness_mm: {
+          type: Type.NUMBER,
+          description: 'Solo per mode="relief": spessore della base piena in mm (default 0.8).',
+        },
+        bridge_width_mm: {
+          type: Type.NUMBER,
+          description:
+            'Solo per mode="connected": larghezza in mm dei ponticelli strutturali per le isole interne (default 1.2).',
+        },
+        min_island_area_mm2: {
+          type: Type.NUMBER,
+          description:
+            'Area minima in mm² per mantenere un’isola secondaria (default 2.5; aumenta se vuoi eliminare più micro-dettagli).',
+        },
+        threshold: {
+          type: Type.INTEGER,
+          description: 'Soglia manuale 1–254 per la binarizzazione (ometti per soglia Otsu automatica).',
+        },
+        invert: {
+          type: Type.BOOLEAN,
+          description:
+            'Forza l’inversione bianco/nero (ometti per rilevamento automatico dallo sfondo).',
+        },
+      },
+      required: ['part_name', 'width_mm', 'thickness_mm'],
+    },
+  },
+  {
     name: 'compile_build123d',
     description:
       'Compila uno script Python build123d (kernel B-Rep OpenCASCADE) che definisce `def build_parts():` restituendo un dict `{ "NomeParte": part }` (o un solido). Esporta automaticamente per ogni parte sia .STL che .STEP B-Rep allineati su Z=0, più l’assieme affiancato su piatto, e restituisce le misure reali esatte in mm.',
@@ -198,8 +263,46 @@ export const AGENT_TOOL_DECLARATIONS: FunctionDeclaration[] = [
           items: { type: Type.STRING },
           description: '2–4 consigli pratici per la stampa FDM (orientamento, materiale, riempimento, dimensioni piatto).',
         },
+        print_profile: {
+          type: Type.OBJECT,
+          description: 'Profilo di stampa strutturato per Bambu Studio (verrà salvato come override per-oggetto nel .3MF).',
+          properties: {
+            recommended_filament: {
+              type: Type.STRING,
+              description: 'Uno tra: PLA, PETG, ABS, ASA, TPU, PETG-CF (scegli il più adatto all’uso del pezzo e alla stampante).',
+            },
+            filament_reason: {
+              type: Type.STRING,
+              description: 'Motivazione breve (1 frase in italiano) del perché consigli questo filamento o eventuali attenzioni rispetto alla stampante.',
+            },
+            layer_height_mm: {
+              type: Type.NUMBER,
+              description: 'Altezza layer consigliata in mm (es. 0.20 standard, 0.16 per dettagli/filetti, 0.24 per pezzi grandi robusti).',
+            },
+            wall_loops: {
+              type: Type.INTEGER,
+              description: 'Numero di pareti perimetrali consigliate (es. 2, 3, 4, 5).',
+            },
+            infill_percent: {
+              type: Type.INTEGER,
+              description: 'Percentuale riempimento consigliata (es. 15, 20, 25, 35).',
+            },
+            infill_pattern: {
+              type: Type.STRING,
+              description: 'Pattern riempimento: gyroid, cubic, grid oppure triangles.',
+            },
+            enable_support: {
+              type: Type.BOOLEAN,
+              description: 'true solo se ci sono sbalzi critici >55-60° non autoportanti, altrimenti false.',
+            },
+            brim_type: {
+              type: Type.STRING,
+              description: 'no_brim oppure outer_only (usa outer_only per pezzi alti/stretti o larghi in ABS/ASA).',
+            },
+          },
+        },
       },
-      required: ['title', 'summary', 'parameters', 'print_notes'],
+      required: ['title', 'summary', 'parameters', 'print_notes', 'print_profile'],
     },
   },
 ];
@@ -234,6 +337,7 @@ export interface ToolExecResult {
     summary: string;
     parameters: CadParameterItem[];
     printNotes: string[];
+    printProfile?: PrintProfileRecommendation;
   };
 }
 
@@ -265,6 +369,153 @@ export async function executeAgentTool(
       ok: res.ok,
       summary: `Consultati standard meccanici/FDM per "${query || 'generale'}"`,
       responsePayload: res.data,
+    };
+  }
+
+  if (toolName === 'trace_image_to_3d') {
+    const refImages = loadProjectReferenceImages(ctx.projectId);
+    if (refImages.length === 0) {
+      return {
+        ok: false,
+        summary: 'Nessuna immagine di riferimento allegata nel progetto',
+        responsePayload: {
+          ok: false,
+          error: 'Nessuna immagine allegata trovata nel progetto. Chiedi all’utente di allegare un’immagine.',
+        },
+      };
+    }
+
+    const rawIdx = Number(args.image_index);
+    const chosenIdx =
+      Number.isFinite(rawIdx) && rawIdx >= 1 && rawIdx <= refImages.length
+        ? Math.floor(rawIdx) - 1
+        : refImages.length - 1;
+    const chosenImg = refImages[chosenIdx];
+
+    const partName = String(args.part_name || 'Silhouette').trim() || 'Silhouette';
+    const widthMm = Math.max(10, Math.min(800, Number(args.width_mm) || Math.max(80, ctx.bedMm.x - 15)));
+    const thicknessMm = Math.max(0.4, Math.min(100, Number(args.thickness_mm) || 2.0));
+    const rawMode = String(args.mode || 'connected').toLowerCase().trim();
+    const mode = ['connected', 'relief', 'raw'].includes(rawMode) ? rawMode : 'connected';
+
+    const versionDir = getVersionDir(ctx.projectId, ctx.version);
+    fs.mkdirSync(versionDir, { recursive: true });
+
+    const cliArgs = [
+      '--image',
+      chosenImg.filePath,
+      '--out-dir',
+      versionDir,
+      '--name',
+      partName,
+      '--width-mm',
+      String(widthMm),
+      '--thickness-mm',
+      String(thicknessMm),
+      '--mode',
+      mode,
+    ];
+
+    if (Number.isFinite(Number(args.max_depth_mm)) && Number(args.max_depth_mm) > 0) {
+      cliArgs.push('--height-mm', String(Number(args.max_depth_mm)));
+    }
+    if (Number.isFinite(Number(args.base_thickness_mm)) && Number(args.base_thickness_mm) > 0) {
+      cliArgs.push('--base-thickness-mm', String(Number(args.base_thickness_mm)));
+    }
+    if (Number.isFinite(Number(args.bridge_width_mm)) && Number(args.bridge_width_mm) > 0) {
+      cliArgs.push('--bridge-width-mm', String(Number(args.bridge_width_mm)));
+    }
+    if (Number.isFinite(Number(args.min_island_area_mm2)) && Number(args.min_island_area_mm2) >= 0) {
+      cliArgs.push('--min-island-area-mm2', String(Number(args.min_island_area_mm2)));
+    }
+    if (Number.isFinite(Number(args.threshold)) && Number(args.threshold) >= 1 && Number(args.threshold) <= 254) {
+      cliArgs.push('--threshold', String(Math.round(Number(args.threshold))));
+    }
+    if (typeof args.invert === 'boolean') {
+      cliArgs.push(args.invert ? '--invert' : '--no-invert');
+    }
+
+    const res = await runPythonTool('image_to_stl.py', cliArgs, 60_000);
+    if (!res.ok || !res.data.ok) {
+      return {
+        ok: false,
+        summary: `Errore vettorializzazione immagine: ${String(res.data.error || 'errore sconosciuto').slice(0, 140)}`,
+        responsePayload: res.data,
+      };
+    }
+
+    const rawParts = Array.isArray(res.data.parts)
+      ? (res.data.parts as Array<Record<string, unknown>>)
+      : [];
+
+    const mappedParts: CompiledPartMeta[] = rawParts.map((p) => ({
+      name: String(p.name || partName),
+      stlFile: String(p.stlFile || ''),
+      stepFile: String(p.stepFile || ''),
+      stlUrl: buildFileUrl(ctx.projectId, ctx.version, String(p.stlFile || '')),
+      stepUrl: buildFileUrl(ctx.projectId, ctx.version, String(p.stepFile || '')),
+      widthMm: Number(p.widthMm || 0),
+      depthMm: Number(p.depthMm || 0),
+      heightMm: Number(p.heightMm || 0),
+      minZ: Number(p.minZ || 0),
+      maxZ: Number(p.maxZ || 0),
+      volumeCm3: Number(p.volumeCm3 || 0),
+      facesCount: Number(p.facesCount || 0),
+      solidsCount: Number(p.solidsCount || 1),
+      isValidBrep: Boolean(p.isValidBrep ?? true),
+      plateOffsetY: Number(p.plateOffsetY || 0),
+    }));
+
+    const combined = (res.data.combined || {}) as Record<string, unknown>;
+    const recipeSummary = [
+      `# Generato automaticamente tramite trace_image_to_3d`,
+      `# Immagine sorgente: [${chosenIdx + 1}] ${chosenImg.originalName}`,
+      `# Parametri: part_name=${JSON.stringify(partName)}, width_mm=${widthMm}, thickness_mm=${thicknessMm}, mode=${JSON.stringify(mode)}`,
+      `# Per modifiche (es. spessore, larghezza, modalità connected/relief), richiama trace_image_to_3d con i nuovi parametri.`,
+    ].join('\n');
+
+    ctx.latestCode = recipeSummary;
+    ctx.latestManifestPath = path.join(versionDir, 'build_manifest.json');
+    ctx.latestParts = mappedParts;
+    ctx.latestCombinedStlUrl = buildFileUrl(
+      ctx.projectId,
+      ctx.version,
+      String(combined.stlFile || 'assembly_plate.stl')
+    );
+    ctx.latestCombinedStepUrl = buildFileUrl(
+      ctx.projectId,
+      ctx.version,
+      String(combined.stepFile || 'assembly_plate.step')
+    );
+    ctx.hasCompiled = true;
+    ctx.hasInspected = false;
+    ctx.hasRendered = false;
+
+    const dimsSummary = mappedParts
+      .map((p) => `${p.name}: ${p.widthMm}×${p.depthMm}×${p.heightMm} mm`)
+      .join(' | ');
+    const traceStats = (res.data.traceStats || {}) as Record<string, unknown>;
+
+    return {
+      ok: true,
+      summary: `Vettorializzato da immagine (${String(traceStats.tracer || 'vector')}, mode=${mode}): ${dimsSummary}`,
+      responsePayload: {
+        ok: true,
+        sourceImageIndex: chosenIdx + 1,
+        sourceImageName: chosenImg.originalName,
+        partCount: mappedParts.length,
+        parts: mappedParts.map((p) => ({
+          name: p.name,
+          widthMm: p.widthMm,
+          depthMm: p.depthMm,
+          heightMm: p.heightMm,
+          volumeCm3: p.volumeCm3,
+          facesCount: p.facesCount,
+          solidsCount: p.solidsCount,
+          isValidBrep: p.isValidBrep,
+        })),
+        traceStats,
+      },
     };
   }
 
@@ -512,6 +763,34 @@ export async function executeAgentTool(
       ? args.print_notes.map((n) => String(n).trim()).filter(Boolean)
       : [];
 
+    let printProfile: PrintProfileRecommendation | undefined;
+    if (args.print_profile && typeof args.print_profile === 'object') {
+      const pp = args.print_profile as Record<string, unknown>;
+      const allowedMats: FilamentMaterial[] = ['PLA', 'PETG', 'ABS', 'ASA', 'TPU', 'PETG-CF'];
+      const rawMat = String(pp.recommended_filament || 'PLA').toUpperCase().trim() as FilamentMaterial;
+      const recommendedFilament: FilamentMaterial = allowedMats.includes(rawMat) ? rawMat : 'PLA';
+      const rawPattern = String(pp.infill_pattern || 'gyroid').toLowerCase().trim();
+      const infillPattern = (['gyroid', 'cubic', 'grid', 'triangles'].includes(rawPattern)
+        ? rawPattern
+        : 'gyroid') as PrintProfileRecommendation['infillPattern'];
+      const layerHeightMm = Math.min(0.32, Math.max(0.08, Number(pp.layer_height_mm) || 0.2));
+      const wallLoops = Math.min(8, Math.max(2, Math.round(Number(pp.wall_loops) || 3)));
+      const infillPercent = Math.min(100, Math.max(5, Math.round(Number(pp.infill_percent) || 20)));
+      const brimType: 'no_brim' | 'outer_only' =
+        String(pp.brim_type || '').toLowerCase() === 'outer_only' ? 'outer_only' : 'no_brim';
+
+      printProfile = {
+        recommendedFilament,
+        filamentReason: String(pp.filament_reason || '').trim(),
+        layerHeightMm: Number(layerHeightMm.toFixed(2)),
+        wallLoops,
+        infillPercent,
+        infillPattern,
+        enableSupport: Boolean(pp.enable_support),
+        brimType,
+      };
+    }
+
     return {
       ok: true,
       summary: 'Progetto verificato e consegnato',
@@ -522,6 +801,7 @@ export async function executeAgentTool(
         summary: String(args.summary || 'Modello CAD generato e verificato.').trim(),
         parameters,
         printNotes,
+        printProfile,
       },
     };
   }

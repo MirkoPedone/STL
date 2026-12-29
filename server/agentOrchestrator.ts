@@ -8,6 +8,7 @@ import {
   loadProjectReferenceImages,
   saveProject,
   type AgentToolTraceItem,
+  type PrintProfileRecommendation,
   type ProjectRecord,
 } from './projectStore.ts';
 import {
@@ -22,7 +23,7 @@ dotenv.config({ path: path.resolve(V2_ROOT, '..', '.env') });
 
 export const AGENT_MODEL_PRIMARY =
   process.env.GEMINI_CAD_MODEL?.trim() || 'gemini-3-flash-preview';
-export const AGENT_MODEL_FALLBACK = process.env.GEMINI_MODEL?.trim() || 'gemini-2.5-flash';
+export const AGENT_MODEL_FALLBACK = process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash';
 
 export interface AgentStreamEvent {
   type:
@@ -61,9 +62,16 @@ IL TUO WORKFLOW OBBLIGATORIO (come un vero ingegnere CAD):
    - Leggi attentamente la richiesta e osserva eventuali immagini/tavole tecniche allegate.
    - Se la richiesta contiene un CONFLITTO GRAVE (es. due varianti complete diverse incollate insieme nello stesso testo, come due dimensioni di tagliapalle in conflitto) oppure mancano misure essenziali non deducibili, chiama SUBITO \`ask_user_clarification\` con 2–3 opzioni chiare invece di tirare a indovinare!
    - Se invece la richiesta è chiara (o l'utente ha appena risposto a un chiarimento), procedi subito alla modellazione.
-2. **STANDARD MECCANICI (quando utile)**:
+2. **IMMAGINI 2D → SILHOUETTE / LOGO / STENCIL / RILIEVO (\`trace_image_to_3d\`) — REGOLA PRIORITARIA**:
+   - Se l'utente allega un'immagine 2D (silhouette di moto/auto/animali, logo, icona, stencil, disegno in bianco e nero o ad alto contrasto) e chiede di trasformarla in un STL/modello 3D piatto o in rilievo con uno spessore dato (es. 2 mm):
+     - **CHIAMA SEMPRE \`trace_image_to_3d\`!**
+     - **NON provare MAI** a ridisegnare manualmente una sagoma organica o un logo usando primitive geometriche (\`Circle\`, \`Rectangle\`, \`Box\`) in \`compile_build123d\`!
+     - Usa \`mode="connected"\` (default) per ottenere una sagoma traforata in **un unico pezzo robusto** (collega automaticamente eventuali isole interne come freni/motore con micro-ponticelli), oppure \`mode="relief"\` se l'utente desidera una base piena sagomata con il disegno in rilievo sopra.
+     - Imposta \`width_mm\` in base alla richiesta dell'utente oppure con ~10–15 mm di margine rispetto al piatto stampante (\`bedMm\`), e passa \`max_depth_mm\` se serve evitare sbordi su Y.
+     - Dopo \`trace_image_to_3d\`, prosegui normalmente con \`inspect_printability_and_fit\` → \`render_inspection_sheet\` → \`finish_and_deliver\`.
+3. **STANDARD MECCANICI (quando utile)**:
    - Per fori viti M2–M8, inserti termici, cuscinetti 608 o tolleranze FDM, chiama \`lookup_standard_engineering\`.
-3. **MODELLAZIONE B-REP IN \`build123d\` (\`compile_build123d\`)**:
+4. **MODELLAZIONE B-REP IN \`build123d\` (\`compile_build123d\`)**:
    - Scrivi Python pulito con \`from build123d import *\` e definisci \`def build_parts():\` che restituisce un dizionario \`{"Nome_Parte": part}\` (es. \`{"Base_Inferiore": base.part, "Coperchio_Superiore": lid.part}\`).
    - **REGOLE FONDAMENTALI DI \`build123d\` (versione 0.15)**:
      a) **Profili estrusi, scanalature longitudinali, guide, binari**: costruisci SEMPRE la sezione trasversale 2D con \`BuildSketch(Plane.XZ)\` (dove X locale = +X globale, Y locale = +Z globale, normale = -Y globale) ed estrudi simmetricamente lungo Y con \`extrude(amount=length / 2, both=True)\`!
@@ -102,7 +110,11 @@ IL TUO WORKFLOW OBBLIGATORIO (come un vero ingegnere CAD):
      - Verifica nella Pianta XY (pannello 2) proporzioni e simmetria!
    - Se noti QUALSIASI difetto geometrico, visivo o dimensionale, correggi il codice Python con \`compile_build123d\`, ri-ispeziona e ri-renderizza finché tutto è perfetto!
 6. **CONSEGNA (\`finish_and_deliver\`)**:
-   - Solo quando compilazione B-Rep, metrologia e verifica visiva sulle 4 viste sono tutte OK, chiama \`finish_and_deliver\` con un riepilogo chiaro in italiano (indicando esattamente cosa è cambiato rispetto a \`vX\` e cosa è rimasto invariato), l'elenco completo e aggiornato dei parametri chiave e consigli pratici per la stampa FDM.`;
+   - Solo quando compilazione B-Rep, metrologia e verifica visiva sulle 4 viste sono tutte OK, chiama \`finish_and_deliver\` con:
+     - un riepilogo chiaro in italiano (indicando esattamente cosa è cambiato rispetto a \`vX\` e cosa è rimasto invariato),
+     - l'elenco completo e aggiornato dei parametri chiave,
+     - consigli pratici per la stampa FDM,
+     - e l'oggetto \`print_profile\` ottimizzato per Bambu Studio tenendo conto del contesto d'uso del pezzo, della stampante e del filamento (se il filamento è \`auto\`, scegli tu il materiale più adatto tra PLA, PETG, ABS, ASA, TPU, PETG-CF e spiega chiaramente perché; se l'utente ha scelto un filamento specifico ma noti un rischio con la sua stampante, segnalalo in \`filament_reason\` e adatta pareti/brim/tolleranze di conseguenza).`;
 
 function getGeminiClient(apiKeyOverride?: string): GoogleGenAI {
   const apiKey = apiKeyOverride?.trim() || process.env.GEMINI_API_KEY?.trim();
@@ -207,8 +219,11 @@ export async function runCadAgentTurn(params: RunAgentTurnParams): Promise<Proje
   const initialParts: Part[] = [];
 
   if (allRefImages.length > 0) {
+    const imgIndexList = allRefImages
+      .map((img, idx) => `[${idx + 1}] ${img.originalName}`)
+      .join(', ');
     initialParts.push({
-      text: `[IMMAGINI DI RIFERIMENTO ORIGINALI ALLEGATE DALL'UTENTE (${allRefImages.length})]`,
+      text: `[IMMAGINI DI RIFERIMENTO ORIGINALI ALLEGATE DALL'UTENTE (${allRefImages.length}): ${imgIndexList}]`,
     });
     for (const img of allRefImages) {
       initialParts.push({
@@ -304,7 +319,14 @@ export async function runCadAgentTurn(params: RunAgentTurnParams): Promise<Proje
         .join(', ')}\n`
     : '';
 
+  const filamentSetting = project.filament || 'auto';
+  const filamentPromptLine =
+    filamentSetting === 'auto'
+      ? 'AUTO (scegli e consiglia tu il filamento migliore tra PLA, PETG, ABS, ASA, TPU, PETG-CF in base all’uso del pezzo e alla stampante!)'
+      : `${filamentSetting} (scelto dall'utente — adatta giochi/pareti/brim a questo materiale e segnala eventuali incompatibilità con la stampante)`;
+
   const initialPrompt = `PIATTO STAMPANTE TARGET: ${project.bedMm.x} × ${project.bedMm.y} mm
+FILAMENTO SELEZIONATO: ${filamentPromptLine}
 IMMAGINI DI RIFERIMENTO ORIGINALI: ${allRefImages.length} | SCHEDA 4 VISTE ATTUALE ALLEGATA: ${
     attachedCurrentRender ? `SÌ (v${baseVersionRecord?.version})` : 'NO'
   }
@@ -323,7 +345,13 @@ Procedi seguendo rigorosamente il workflow ingegneristico (${
   const contents: Content[] = [{ role: 'user', parts: initialParts }];
   const toolTrace: AgentToolTraceItem[] = [];
   const candidateModels = Array.from(
-    new Set([AGENT_MODEL_PRIMARY, 'gemini-3-flash-preview', AGENT_MODEL_FALLBACK, 'gemini-2.5-flash'])
+    new Set([
+      AGENT_MODEL_PRIMARY,
+      'gemini-3-flash-preview',
+      AGENT_MODEL_FALLBACK,
+      'gemini-3.5-flash',
+      'gemini-3.5-flash-lite',
+    ])
   );
   let activeModelIdx = 0;
   let modelUsed = candidateModels[0];
@@ -336,6 +364,7 @@ Procedi seguendo rigorosamente il workflow ingegneristico (${
         summary: string;
         parameters: Array<{ label: string; valueMm: number }>;
         printNotes: string[];
+        printProfile?: PrintProfileRecommendation;
       }
     | undefined;
   let clarificationReq:
@@ -373,7 +402,7 @@ Procedi seguendo rigorosamente il workflow ingegneristico (${
             contents,
             config: config as never,
           }),
-          45_000,
+          75_000,
           modelUsed,
           signal
         );
@@ -567,6 +596,9 @@ Procedi seguendo rigorosamente il workflow ingegneristico (${
     project.summary = finishedDelivery.summary;
     project.parameters = finishedDelivery.parameters;
     project.printNotes = finishedDelivery.printNotes;
+    if (finishedDelivery.printProfile) {
+      project.printProfile = finishedDelivery.printProfile;
+    }
   }
 
   const assistantSummary =
@@ -603,6 +635,8 @@ function describeToolStart(tool: string, args: Record<string, unknown>): string 
       return 'Preparazione domanda di chiarimento...';
     case 'lookup_standard_engineering':
       return `Consultazione standard meccanici (${String(args.query || 'tutti')})...`;
+    case 'trace_image_to_3d':
+      return `Vettorializzazione immagine → 3D (${String(args.part_name || 'Silhouette')}, ${String(args.width_mm || '?')} mm, spessore ${String(args.thickness_mm || 2)} mm)...`;
     case 'compile_build123d':
       return args.change_note
         ? `Compilazione B-Rep build123d: ${String(args.change_note)}`

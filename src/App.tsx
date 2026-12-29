@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  FilamentChoice,
   LiveToolStep,
   ProjectListItem,
   ProjectRecord,
@@ -92,6 +93,7 @@ export const App: React.FC = () => {
   const [project, setProject] = useState<ProjectRecord | null>(null);
   const [viewedVersionNum, setViewedVersionNum] = useState<number | null>(null);
   const [bedMm, setBedMm] = useState<{ x: number; y: number }>(initialSession.defaultBedMm);
+  const [filament, setFilament] = useState<FilamentChoice>(initialSession.defaultFilament);
 
   const [platePlan, setPlatePlan] = useState<MultiPlatePlan | null>(null);
   const [activePlateId, setActivePlateId] = useState<number | 'all'>('all');
@@ -159,10 +161,12 @@ export const App: React.FC = () => {
       null;
 
     const effectiveBed = savedUi?.bedMm ?? rec.bedMm ?? { x: 256, y: 256 };
+    const effectiveFilament: FilamentChoice = savedUi?.filament ?? rec.filament ?? 'auto';
 
     setProject(rec);
     setViewedVersionNum(targetVerObj?.version ?? null);
     setBedMm(effectiveBed);
+    setFilament(effectiveFilament);
     setInitialScrollTop(savedUi?.chatScrollTop ?? 0);
     setSelectedInstanceId(null);
 
@@ -296,16 +300,17 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('popstate', onPopState);
   }, [applyLoadedProject]);
 
-  // Persist per-project UI state (viewedVersion, bedMm, platePlan, activePlateId)
+  // Persist per-project UI state (viewedVersion, bedMm, filament, platePlan, activePlateId)
   useEffect(() => {
     if (!project || !activeVersionObj) return;
     savePerProjectUiState(project.id, {
       version: activeVersionObj.version,
       bedMm,
+      filament,
       activePlateId,
       platePlan,
     });
-  }, [project, activeVersionObj, bedMm, activePlateId, platePlan]);
+  }, [project, activeVersionObj, bedMm, filament, activePlateId, platePlan]);
 
   // Switch viewed version (Time-Travel!)
   const handleSelectVersion = (verNum: number) => {
@@ -338,6 +343,15 @@ export const App: React.FC = () => {
     if (project) {
       updateProjectMetaApi(project.id, { bedMm: nextBed }).catch(() => {});
     }
+  };
+
+  const handleChangeFilament = (nextFil: FilamentChoice) => {
+    setFilament(nextFil);
+    saveGlobalSession({ defaultFilament: nextFil });
+    if (project) {
+      updateProjectMetaApi(project.id, { filament: nextFil }).catch(() => {});
+    }
+    notify(nextFil === 'auto' ? 'Filamento: Auto (consigliato dall’AI)' : `Filamento impostato: ${nextFil}`);
   };
 
   const handleAutoArrange = () => {
@@ -468,6 +482,7 @@ export const App: React.FC = () => {
           files,
           bedX: bedMm.x,
           bedY: bedMm.y,
+          filament,
           baseVersion: baseVerToUse,
         },
         (ev) => {
@@ -780,6 +795,9 @@ export const App: React.FC = () => {
             onSelectInstance={setSelectedInstanceId}
             bedMm={bedMm}
             onChangeBed={handleChangeBed}
+            filament={filament}
+            onChangeFilament={handleChangeFilament}
+            aiPrintProfile={project?.printProfile}
             onAutoArrange={handleAutoArrange}
             onAddEmptyPlate={handleAddEmptyPlate}
             onRotateInstance={handleRotateInstance}
@@ -823,6 +841,9 @@ export const App: React.FC = () => {
             version={activeVersionObj}
             latestVersionNumber={latestVersionObj?.version ?? null}
             plan={platePlan}
+            bedMm={bedMm}
+            filament={filament}
+            onChangeFilament={handleChangeFilament}
             activePlateId={activePlateId}
             selectedInstanceId={selectedInstanceId}
             onSelectVersion={handleSelectVersion}

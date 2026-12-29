@@ -18,6 +18,7 @@ import {
   loadProject,
   saveProject,
   saveUploadedReferenceImages,
+  type FilamentChoice,
 } from './projectStore.ts';
 import { checkPythonKernelHealth, executeAgentTool, type AgentRunContext } from './toolRegistry.ts';
 
@@ -68,7 +69,23 @@ app.get('/api/projects/:id', (req, res) => {
   res.json(rec);
 });
 
-// 3b. Update project title or target bed dimensions
+const VALID_FILAMENTS = new Set<FilamentChoice>([
+  'auto',
+  'PLA',
+  'PETG',
+  'ABS',
+  'ASA',
+  'TPU',
+  'PETG-CF',
+]);
+
+function normalizeFilament(raw: unknown): FilamentChoice | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim() as FilamentChoice;
+  return VALID_FILAMENTS.has(trimmed) ? trimmed : undefined;
+}
+
+// 3b. Update project title, target bed dimensions, or filament
 app.patch('/api/projects/:id', (req, res) => {
   const rec = loadProject(req.params.id);
   if (!rec) {
@@ -87,6 +104,10 @@ app.patch('/api/projects/:id', (req, res) => {
       x: Math.max(80, Math.min(1000, Number(req.body.bedMm.x))),
       y: Math.max(80, Math.min(1000, Number(req.body.bedMm.y))),
     };
+  }
+  const nextFil = normalizeFilament(req.body?.filament);
+  if (nextFil) {
+    rec.filament = nextFil;
   }
   saveProject(rec);
   res.json(rec);
@@ -158,6 +179,7 @@ app.post('/api/agent/run', upload.array('photos', 4), async (req, res) => {
   const projectId = req.body?.projectId ? String(req.body.projectId).trim() : '';
   const bedX = Math.max(80, Math.min(1000, Number(req.body?.bedX) || 256));
   const bedY = Math.max(80, Math.min(1000, Number(req.body?.bedY) || 256));
+  const filament = normalizeFilament(req.body?.filament);
   const maxSteps = Math.max(4, Math.min(10, Number(req.body?.maxSteps) || 8));
   const rawBaseVer = req.body?.baseVersion ? Number(req.body.baseVersion) : undefined;
   const baseVersion =
@@ -179,8 +201,10 @@ app.post('/api/agent/run', upload.array('photos', 4), async (req, res) => {
   if (!project) {
     const titleGuess = message.split('\n')[0].slice(0, 52) || 'Nuovo progetto CAD';
     project = createProject(titleGuess, { x: bedX, y: bedY });
+    if (filament) project.filament = filament;
   } else {
     project.bedMm = { x: bedX, y: bedY };
+    if (filament) project.filament = filament;
   }
 
   let savedImageUrls: string[] = [];

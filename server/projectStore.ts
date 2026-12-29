@@ -103,12 +103,28 @@ export interface ProjectVersionSummary {
   renderUrl?: string;
 }
 
+export type FilamentMaterial = 'PLA' | 'PETG' | 'ABS' | 'ASA' | 'TPU' | 'PETG-CF';
+export type FilamentChoice = 'auto' | FilamentMaterial;
+
+export interface PrintProfileRecommendation {
+  recommendedFilament: FilamentMaterial;
+  filamentReason: string;
+  layerHeightMm: number;
+  wallLoops: number;
+  infillPercent: number;
+  infillPattern: 'gyroid' | 'cubic' | 'grid' | 'triangles';
+  enableSupport: boolean;
+  brimType: 'no_brim' | 'outer_only';
+}
+
 export interface ProjectRecord {
   id: string;
   title: string;
   createdAt: number;
   updatedAt: number;
   bedMm: { x: number; y: number };
+  filament?: FilamentChoice;
+  printProfile?: PrintProfileRecommendation | null;
   modelUsed?: string;
   summary?: string;
   parameters: CadParameterItem[];
@@ -242,7 +258,7 @@ export function saveUploadedReferenceImages(
 
 export function loadProjectReferenceImages(
   projectId: string
-): Array<{ buffer: Buffer; originalName: string; mimeType: string }> {
+): Array<{ buffer: Buffer; originalName: string; filePath: string; mimeType: string }> {
   const refDir = path.join(getProjectDir(projectId), 'refs');
   if (!fs.existsSync(refDir)) return [];
   const files = fs.readdirSync(refDir).sort().slice(-4);
@@ -254,9 +270,11 @@ export function loadProjectReferenceImages(
         : ext === '.webp'
         ? 'image/webp'
         : 'image/jpeg';
+    const filePath = path.join(refDir, fileName);
     return {
-      buffer: fs.readFileSync(path.join(refDir, fileName)),
+      buffer: fs.readFileSync(filePath),
       originalName: fileName,
+      filePath,
       mimeType,
     };
   });

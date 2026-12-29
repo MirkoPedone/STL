@@ -2,6 +2,7 @@ node_modules
 dist
 .venv
 projects
+exports
 .env
 .env.local
 .DS_Store

@@ -2440,6 +2440,77 @@ button:disabled {
   text-decoration: none;
 }
 
+.print-profile-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.42rem;
+  padding: 0.55rem 0.6rem;
+  border-radius: 7px;
+  background: var(--bg-input);
+  border: 1px solid rgba(56, 189, 248, 0.25);
+}
+
+.print-profile-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+}
+
+.print-profile-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.filament-badge {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #e0f2fe;
+}
+
+.ai-rec-tag {
+  font-size: 0.66rem;
+  font-weight: 650;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--ok-bg);
+  border: 1px solid var(--ok-border);
+  color: var(--ok-text);
+}
+
+.profile-reason {
+  margin: 0;
+  font-size: 0.74rem;
+  color: var(--text-secondary);
+  line-height: 1.38;
+}
+
+.profile-override-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.28rem;
+}
+
+.profile-chip {
+  font-family: var(--font-mono);
+  font-size: 0.69rem;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+}
+
+.btn-apply-ai-fil {
+  align-self: flex-start;
+}
+
 .metro-row-top {
   display: flex;
   align-items: center;

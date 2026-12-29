@@ -99,12 +99,28 @@ export interface ProjectVersionSummary {
   renderUrl?: string;
 }
 
+export type FilamentMaterial = 'PLA' | 'PETG' | 'ABS' | 'ASA' | 'TPU' | 'PETG-CF';
+export type FilamentChoice = 'auto' | FilamentMaterial;
+
+export interface PrintProfileRecommendation {
+  recommendedFilament: FilamentMaterial;
+  filamentReason: string;
+  layerHeightMm: number;
+  wallLoops: number;
+  infillPercent: number;
+  infillPattern: 'gyroid' | 'cubic' | 'grid' | 'triangles';
+  enableSupport: boolean;
+  brimType: 'no_brim' | 'outer_only';
+}
+
 export interface ProjectRecord {
   id: string;
   title: string;
   createdAt: number;
   updatedAt: number;
   bedMm: { x: number; y: number };
+  filament?: FilamentChoice;
+  printProfile?: PrintProfileRecommendation | null;
   modelUsed?: string;
   summary?: string;
   parameters: CadParameterItem[];

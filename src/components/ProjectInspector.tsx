@@ -19,20 +19,30 @@ import {
   Scissors,
   Trash2,
 } from 'lucide-react';
-import type { ProjectRecord, ProjectVersionSummary } from '../types';
+import type {
+  FilamentChoice,
+  ProjectRecord,
+  ProjectVersionSummary,
+} from '../types';
 import type {
   BuildPlateLayout,
   MultiPlatePlan,
   PlatePartInstance,
 } from '../lib/platePacker';
 import { exportMultiPlate3mf, exportSinglePlateStl } from '../lib/bambu3mfLite';
-import { estimatePrintWeightGrams } from '../lib/workspaceState';
+import {
+  estimateMaterialWeightGrams,
+  resolveEffectivePrintSettings,
+} from '../lib/filamentProfiles';
 
 interface ProjectInspectorProps {
   project: ProjectRecord | null;
   version: ProjectVersionSummary | null;
   latestVersionNumber: number | null;
   plan: MultiPlatePlan | null;
+  bedMm: { x: number; y: number };
+  filament: FilamentChoice;
+  onChangeFilament: (next: FilamentChoice) => void;
   activePlateId: number | 'all';
   selectedInstanceId: string | null;
   onSelectVersion: (version: number) => void;
@@ -180,6 +190,9 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
   version,
   latestVersionNumber,
   plan,
+  bedMm,
+  filament,
+  onChangeFilament,
   activePlateId,
   selectedInstanceId,
   onSelectVersion,
@@ -238,6 +251,16 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
   const totalCopies = plan?.totalCopies ?? 0;
   const isOlderVersion =
     latestVersionNumber !== null && version.version !== latestVersionNumber;
+  const effPrint = resolveEffectivePrintSettings({
+    filamentChoice: filament,
+    aiProfile: project.printProfile,
+    bedMm,
+    partInspection: inspection?.parts?.[0] ?? null,
+  });
+  const aiSuggestedOtherMaterial =
+    filament !== 'auto' &&
+    Boolean(project.printProfile?.recommendedFilament) &&
+    project.printProfile?.recommendedFilament !== filament;
   const { rows: timelineRows, laneCount } = buildVersionTimeline(project.versions);
   const laneStep = 13;
   const graphWidth = Math.max(18, laneCount * laneStep + 8);
@@ -256,8 +279,17 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
     if (!plan || exportingKey) return;
     setExportingKey('all-3mf');
     try {
-      const res = await exportMultiPlate3mf(`${project.title}_v${version.version}`, plan);
-      onNotify?.(`Esportato ${res.fileName} (${res.plateCount} piatti)`);
+      const res = await exportMultiPlate3mf(
+        `${project.title}_v${version.version}`,
+        plan,
+        undefined,
+        {
+          filamentChoice: filament,
+          aiProfile: project.printProfile,
+          inspection: version.inspection,
+        }
+      );
+      onNotify?.(`Esportato ${res.fileName} (${res.plateCount} piatti · ${res.material})`);
     } finally {
       setExportingKey(null);
     }
@@ -270,9 +302,14 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
       const res = await exportMultiPlate3mf(
         `${project.title}_v${version.version}`,
         plan,
-        plate.plateId
+        plate.plateId,
+        {
+          filamentChoice: filament,
+          aiProfile: project.printProfile,
+          inspection: version.inspection,
+        }
       );
-      onNotify?.(`Esportato ${res.fileName}`);
+      onNotify?.(`Esportato ${res.fileName} (${res.material})`);
     } finally {
       setExportingKey(null);
     }
@@ -535,7 +572,11 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
                 (s, it) => s + (it.partMeta.volumeCm3 || 0),
                 0
               );
-              const plateWeight = estimatePrintWeightGrams(plateVol);
+              const plateWeight = estimateMaterialWeightGrams(
+                plateVol,
+                effPrint.material,
+                effPrint.infillPercent
+              );
 
               return (
                 <div
@@ -552,7 +593,7 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
                     >
                       <strong>{plate.label}</strong>
                       <span className="mono-dim">
-                        {plate.utilizationPct}% · ~{plateWeight.practicalPlaGrams}g
+                        {plate.utilizationPct}% · ~{plateWeight.practicalGrams}g {effPrint.material}
                       </span>
                     </button>
                     <span className={`mini-badge ${plate.overflow ? 'badge-err' : 'badge-ok'}`}>
@@ -719,13 +760,18 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
 
         <div className="export-parts-list">
           {version.parts.map((p) => {
-            const wEst = estimatePrintWeightGrams(p.volumeCm3);
+            const wEst = estimateMaterialWeightGrams(
+              p.volumeCm3,
+              effPrint.material,
+              effPrint.infillPercent
+            );
             return (
               <div key={p.name} className="export-part-row">
                 <div className="export-part-info">
                   <strong>{p.name}</strong>
                   <span className="mono-dim">
-                    {p.widthMm} × {p.depthMm} × {p.heightMm} mm · ~{wEst.practicalPlaGrams}g PLA
+                    {p.widthMm} × {p.depthMm} × {p.heightMm} mm · ~{wEst.practicalGrams}g{' '}
+                    {effPrint.material}
                   </span>
                 </div>
                 <div className="export-part-btns">
@@ -795,6 +841,57 @@ export const ProjectInspector: React.FC<ProjectInspectorProps> = ({
                 </>
               )}
             </span>
+          </div>
+
+          <div className="print-profile-box">
+            <div className="print-profile-top">
+              <div className="print-profile-title">
+                <span className="filament-badge">{effPrint.material}</span>
+                {effPrint.isAiRecommended && (
+                  <span className="ai-rec-tag">Consigliato AI</span>
+                )}
+              </div>
+              <span className="mono-dim">incluso nel .3MF</span>
+            </div>
+
+            <p className="profile-reason">
+              {effPrint.reason || effPrint.spec.summary}
+            </p>
+
+            {aiSuggestedOtherMaterial && project.printProfile && (
+              <button
+                type="button"
+                className="btn-secondary btn-sm btn-apply-ai-fil"
+                onClick={() => onChangeFilament(project.printProfile!.recommendedFilament)}
+              >
+                Usa consiglio AI: {project.printProfile.recommendedFilament}
+              </button>
+            )}
+
+            <div className="profile-override-chips">
+              <span className="profile-chip">Layer {effPrint.layerHeightMm} mm</span>
+              <span className="profile-chip">{effPrint.wallLoops} pareti</span>
+              <span className="profile-chip">
+                {effPrint.infillPercent}% {effPrint.infillPattern}
+              </span>
+              <span className="profile-chip">
+                Supporti: {effPrint.enableSupport ? 'Albero Auto' : 'No'}
+              </span>
+              <span className="profile-chip">
+                Brim: {effPrint.brimType === 'outer_only' ? 'Esterno' : 'No'}
+              </span>
+            </div>
+
+            {effPrint.printerWarnings.length > 0 && (
+              <div className="inline-callout callout-warning">
+                <AlertTriangle size={14} aria-hidden="true" />
+                <div className="callout-lines">
+                  {effPrint.printerWarnings.map((w, idx) => (
+                    <span key={idx}>{w}</span>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="metro-list">
