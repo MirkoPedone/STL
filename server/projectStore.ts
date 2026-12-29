@@ -261,7 +261,7 @@ export function loadProjectReferenceImages(
 ): Array<{ buffer: Buffer; originalName: string; filePath: string; mimeType: string }> {
   const refDir = path.join(getProjectDir(projectId), 'refs');
   if (!fs.existsSync(refDir)) return [];
-  const files = fs.readdirSync(refDir).sort().slice(-4);
+  const files = fs.readdirSync(refDir).sort().slice(-12);
   return files.map((fileName) => {
     const ext = path.extname(fileName).toLowerCase();
     const mimeType =

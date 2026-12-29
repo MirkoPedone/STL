@@ -65,6 +65,7 @@ IL TUO WORKFLOW OBBLIGATORIO (come un vero ingegnere CAD):
 2. **IMMAGINI 2D → SILHOUETTE / LOGO / STENCIL / RILIEVO (\`trace_image_to_3d\`) — REGOLA PRIORITARIA**:
    - Se l'utente allega un'immagine 2D (silhouette di moto/auto/animali, logo, icona, stencil, disegno in bianco e nero o ad alto contrasto) e chiede di trasformarla in un STL/modello 3D piatto o in rilievo con uno spessore dato (es. 2 mm):
      - **CHIAMA SEMPRE \`trace_image_to_3d\`!**
+     - **RIFERIMENTI A FOTO NUMERATE**: ogni immagine allegata è etichettata esplicitamente \`[FOTO 1 / IMG 1]\`, \`[FOTO 2 / IMG 2]\`, ecc. Quando l'utente scrive "foto 1", "img 1", "immagine 2", "la seconda foto" o simili, riferisciti ESATTAMENTE all'immagine con quell'indice \`N\` e passa \`image_index=N\` a \`trace_image_to_3d\`!
      - **NON provare MAI** a ridisegnare manualmente una sagoma organica o un logo usando primitive geometriche (\`Circle\`, \`Rectangle\`, \`Box\`) in \`compile_build123d\`!
      - Usa \`mode="connected"\` (default) per ottenere una sagoma traforata in **un unico pezzo robusto** (collega automaticamente eventuali isole interne come freni/motore con micro-ponticelli), oppure \`mode="relief"\` se l'utente desidera una base piena sagomata con il disegno in rilievo sopra.
      - Imposta \`width_mm\` in base alla richiesta dell'utente oppure con ~10–15 mm di margine rispetto al piatto stampante (\`bedMm\`), e passa \`max_depth_mm\` se serve evitare sbordi su Y.
@@ -220,12 +221,17 @@ export async function runCadAgentTurn(params: RunAgentTurnParams): Promise<Proje
 
   if (allRefImages.length > 0) {
     const imgIndexList = allRefImages
-      .map((img, idx) => `[${idx + 1}] ${img.originalName}`)
+      .map((img, idx) => `Foto ${idx + 1} (${img.originalName})`)
       .join(', ');
     initialParts.push({
-      text: `[IMMAGINI DI RIFERIMENTO ORIGINALI ALLEGATE DALL'UTENTE (${allRefImages.length}): ${imgIndexList}]`,
+      text: `[IMMAGINI DI RIFERIMENTO ALLEGATE DALL'UTENTE (${allRefImages.length}): ${imgIndexList}. Se l'utente cita "foto N", "img N" o "immagine N", corrisponde esattamente a [FOTO N / IMG N] qui sotto.]`,
     });
-    for (const img of allRefImages) {
+    for (let i = 0; i < allRefImages.length; i++) {
+      const img = allRefImages[i];
+      const num = i + 1;
+      initialParts.push({
+        text: `[FOTO ${num} / IMG ${num} — file: ${img.originalName}]`,
+      });
       initialParts.push({
         inlineData: {
           data: img.buffer.toString('base64'),

@@ -698,6 +698,7 @@ button:disabled {
 }
 
 .msg-ref-thumb-btn {
+  position: relative;
   width: 58px;
   height: 58px;
   padding: 0;
@@ -706,6 +707,22 @@ button:disabled {
   border: 1px solid var(--border-strong);
   background: var(--bg-input);
   cursor: pointer;
+}
+
+.photo-index-badge {
+  position: absolute;
+  left: 2px;
+  bottom: 2px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(13, 17, 23, 0.86);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #e6edf3;
+  font-size: 0.6rem;
+  font-weight: 700;
+  line-height: 1.15;
+  pointer-events: none;
+  letter-spacing: 0.01em;
 }
 
 .msg-ref-thumb-btn:hover {

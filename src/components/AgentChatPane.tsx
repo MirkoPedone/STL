@@ -730,6 +730,16 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
   }, [running]);
 
   const messages = project?.messages ?? [];
+  // Compute chronological 1-based reference photo index for every message & upcoming attachments
+  let runningPhotoOffset = 0;
+  const msgPhotoBaseIndex = messages.map((m) => {
+    const base = runningPhotoOffset;
+    const count = m.imageUrls?.length ?? m.imageNames?.length ?? 0;
+    runningPhotoOffset += count;
+    return base;
+  });
+  const existingPhotoCount = runningPhotoOffset;
+
   const activeHistoryEntry =
     historyCursor >= 0 && historyCursor < historyEntries.length
       ? historyEntries[historyCursor]
@@ -1001,31 +1011,38 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
                   {/* Persistent Reference Image Thumbnails (or fallback filename pills) */}
                   {turn.imageUrls && turn.imageUrls.length > 0 ? (
                     <div className="msg-ref-thumbs">
-                      {turn.imageUrls.map((url, idx) => (
-                        <button
-                          key={idx}
-                          type="button"
-                          className="msg-ref-thumb-btn"
-                          onClick={() => onOpenRenderLightbox(url)}
-                          title={turn.imageNames?.[idx] || 'Apri immagine di riferimento'}
-                        >
-                          <img
-                            src={url}
-                            alt={turn.imageNames?.[idx] || `Allegato ${idx + 1}`}
-                            loading="lazy"
-                          />
-                        </button>
-                      ))}
+                      {turn.imageUrls.map((url, idx) => {
+                        const photoNum = (msgPhotoBaseIndex[msgIdx] ?? 0) + idx + 1;
+                        return (
+                          <button
+                            key={idx}
+                            type="button"
+                            className="msg-ref-thumb-btn"
+                            onClick={() => onOpenRenderLightbox(url)}
+                            title={`Foto ${photoNum} — ${turn.imageNames?.[idx] || 'Apri immagine di riferimento'}`}
+                          >
+                            <img
+                              src={url}
+                              alt={`Foto ${photoNum}: ${turn.imageNames?.[idx] || `Allegato ${idx + 1}`}`}
+                              loading="lazy"
+                            />
+                            <span className="photo-index-badge">Foto {photoNum}</span>
+                          </button>
+                        );
+                      })}
                     </div>
                   ) : (
                     turn.imageNames &&
                     turn.imageNames.length > 0 && (
                       <div className="msg-attachments">
-                        {turn.imageNames.map((name, idx) => (
-                          <span key={idx} className="att-pill">
-                            {name}
-                          </span>
-                        ))}
+                        {turn.imageNames.map((name, idx) => {
+                          const photoNum = (msgPhotoBaseIndex[msgIdx] ?? 0) + idx + 1;
+                          return (
+                            <span key={idx} className="att-pill">
+                              Foto {photoNum}: {name}
+                            </span>
+                          );
+                        })}
                       </div>
                     )
                   )}
@@ -1310,19 +1327,23 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
 
           {attached.length > 0 && (
             <div className="composer-thumbs">
-              {attached.map((a) => (
-                <div key={a.id} className="composer-thumb">
-                  <img src={a.previewUrl} alt={a.file.name} />
-                  <button
-                    type="button"
-                    className="btn-remove-thumb"
-                    aria-label={`Rimuovi ${a.file.name}`}
-                    onClick={() => handleRemoveAttached(a.id)}
-                  >
-                    <X size={11} aria-hidden="true" />
-                  </button>
-                </div>
-              ))}
+              {attached.map((a, idx) => {
+                const photoNum = existingPhotoCount + idx + 1;
+                return (
+                  <div key={a.id} className="composer-thumb">
+                    <img src={a.previewUrl} alt={`Foto ${photoNum}: ${a.file.name}`} />
+                    <span className="photo-index-badge">Foto {photoNum}</span>
+                    <button
+                      type="button"
+                      className="btn-remove-thumb"
+                      aria-label={`Rimuovi Foto ${photoNum} (${a.file.name})`}
+                      onClick={() => handleRemoveAttached(a.id)}
+                    >
+                      <X size={11} aria-hidden="true" />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
 
