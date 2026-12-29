@@ -128,30 +128,62 @@ export const AGENT_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         image_index: {
           type: Type.INTEGER,
           description:
-            'Indice 1-based dell’immagine di riferimento allegata da tracciare (es. 1 per la prima, 2 per la seconda). Se omesso, usa l’immagine più recente.',
+            'Indice 1-based dell’immagine di riferimento allegata da tracciare per il fronte (es. 1 per Foto 1, 2 per Foto 2). Se omesso, usa l’immagine più recente.',
+        },
+        back_image_index: {
+          type: Type.INTEGER,
+          description:
+            'Opzionale: indice 1-based della seconda immagine per il RETRO (segnalibri, targhette o medaglie fronte/retro, es. 2 per Foto 2).',
         },
         part_name: {
           type: Type.STRING,
-          description: 'Nome pulito della parte esportata (es. "Moto_Naked", "Logo_Officina").',
+          description: 'Nome pulito della parte esportata (es. "Moto_Naked", "Segnalibro_Frieren").',
         },
         width_mm: {
           type: Type.NUMBER,
           description:
-            'Larghezza target X in mm (es. 165 per un piatto 180×180 mm). Le proporzioni originali dell’immagine vengono preservate automaticamente.',
+            'Larghezza target X in mm (es. 165 per silhouette su piatto 180×180, oppure 50 per un segnalibro).',
         },
         max_depth_mm: {
           type: Type.NUMBER,
           description:
-            'Opzionale: profondità massima Y in mm per garantire che il modello non superi il piatto.',
+            'Altezza/profondità Y in mm (per base_shape="rect" definisce la lunghezza esatta del segnalibro/targa, es. 150 mm; altrimenti limita la profondità sul piatto).',
         },
         thickness_mm: {
           type: Type.NUMBER,
-          description: 'Spessore totale di estrusione lungo Z in mm (es. 2.0).',
+          description: 'Spessore totale lungo Z in mm (es. 2.0).',
         },
         mode: {
           type: Type.STRING,
           description:
-            'Modalità stampa: "connected" (default, sagoma traforata in un unico pezzo robusto con micro-ponticelli automatici per collegare isole interne), "relief" (base piena sagomata + disegno in rilievo sopra), oppure "raw" (mantiene eventuali isole separate).',
+            'Modalità stampa: "connected" (sagoma traforata in un unico pezzo con micro-ponticelli), "relief" (base + disegno in rilievo), oppure "raw" (isole separate).',
+        },
+        art_style: {
+          type: Type.STRING,
+          description:
+            'Stile estrazione: "auto" (default: rileva automaticamente illustrazioni a colori/pastello -> "lineart" oppure sagome B/N -> "silhouette"), "silhouette" (Otsu), oppure "lineart" (estrazione contorni adattiva per disegni/anime/acquerelli).',
+        },
+        base_shape: {
+          type: Type.STRING,
+          description:
+            'Forma della base: "auto" (default), "none" (solo sagoma traforata), "contour" (base sagomata intorno al disegno), oppure "rect" (rettangolo arrotondato per segnalibri, portachiavi e targhette).',
+        },
+        double_sided_mode: {
+          type: Type.STRING,
+          description:
+            'Solo quando back_image_index è impostato: "flush_inlay" (multicolore AMS a filo: esporta Base + Intarsio_Fronte + Intarsio_Retro allo stesso livello Z!), "two_halves" (2 metà piatte da incollare con rilievo su entrambi i lati), oppure "deboss_back" (pezzo unico con fronte in rilievo e retro inciso).',
+        },
+        corner_radius_mm: {
+          type: Type.NUMBER,
+          description: 'Solo per base_shape="rect": raggio smusso angoli in mm (default 5.0).',
+        },
+        border_width_mm: {
+          type: Type.NUMBER,
+          description: 'Solo per base_shape="rect": larghezza cornice perimetrale in mm (default 1.6; 0 per nessuna cornice).',
+        },
+        hole_diameter_mm: {
+          type: Type.NUMBER,
+          description: 'Solo per base_shape="rect": diametro foro superiore in mm per nastrino/portachiavi (es. 4.0; default 0 = nessun foro).',
         },
         base_thickness_mm: {
           type: Type.NUMBER,
@@ -416,6 +448,33 @@ export async function executeAgentTool(
       mode,
     ];
 
+    if (Number.isFinite(Number(args.back_image_index))) {
+      const bIdx = Math.floor(Number(args.back_image_index)) - 1;
+      if (bIdx >= 0 && bIdx < refImages.length) {
+        cliArgs.push('--back-image', refImages[bIdx].filePath);
+      }
+    }
+    if (typeof args.art_style === 'string' && ['auto', 'silhouette', 'lineart'].includes(args.art_style.trim())) {
+      cliArgs.push('--art-style', args.art_style.trim());
+    }
+    if (typeof args.base_shape === 'string' && ['auto', 'none', 'contour', 'rect'].includes(args.base_shape.trim())) {
+      cliArgs.push('--base-shape', args.base_shape.trim());
+    }
+    if (
+      typeof args.double_sided_mode === 'string' &&
+      ['flush_inlay', 'two_halves', 'deboss_back'].includes(args.double_sided_mode.trim())
+    ) {
+      cliArgs.push('--double-sided-mode', args.double_sided_mode.trim());
+    }
+    if (Number.isFinite(Number(args.corner_radius_mm)) && Number(args.corner_radius_mm) >= 0) {
+      cliArgs.push('--corner-radius-mm', String(Number(args.corner_radius_mm)));
+    }
+    if (Number.isFinite(Number(args.border_width_mm)) && Number(args.border_width_mm) >= 0) {
+      cliArgs.push('--border-width-mm', String(Number(args.border_width_mm)));
+    }
+    if (Number.isFinite(Number(args.hole_diameter_mm)) && Number(args.hole_diameter_mm) >= 0) {
+      cliArgs.push('--hole-diameter-mm', String(Number(args.hole_diameter_mm)));
+    }
     if (Number.isFinite(Number(args.max_depth_mm)) && Number(args.max_depth_mm) > 0) {
       cliArgs.push('--height-mm', String(Number(args.max_depth_mm)));
     }
