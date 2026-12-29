@@ -71,6 +71,7 @@ export interface ChatTurnRecord {
   timestamp: number;
   imageNames?: string[];
   imageUrls?: string[];
+  modelNames?: string[];
   clarification?: {
     question: string;
     reason?: string;

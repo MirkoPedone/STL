@@ -27,6 +27,13 @@ export function checkPythonKernelHealth(): { ready: boolean; pythonPath: string 
   };
 }
 
+export async function inspectReference3dFile(
+  filePath: string
+): Promise<Record<string, unknown> | null> {
+  const res = await runPythonTool('inspect_3mf_ref.py', ['--file', filePath], 15_000);
+  return res.ok ? res.data : null;
+}
+
 async function runPythonTool(
   scriptName: string,
   args: string[],

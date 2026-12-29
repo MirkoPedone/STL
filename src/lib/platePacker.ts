@@ -37,6 +37,16 @@ export interface MultiPlatePlan {
   overflowCount: number;
 }
 
+export function parseEmbeddedInlayPart(
+  partName: string
+): { prefix: string; role: 'base' | 'inlay' } | null {
+  const baseMatch = partName.match(/^(.+)_Base$/i);
+  if (baseMatch) return { prefix: baseMatch[1], role: 'base' };
+  const inlayMatch = partName.match(/^(.+)_Intarsio(?:_.+)?$/i);
+  if (inlayMatch) return { prefix: inlayMatch[1], role: 'inlay' };
+  return null;
+}
+
 interface FreeRect {
   x: number;
   y: number;
@@ -374,8 +384,31 @@ export function autoArrangePlates(
     );
   }
 
+  // Group embedded flush-inlay companions (*_Intarsio_*) with their *_Base so they stay
+  // stacked at the exact same X/Y/rotation as ONE single multicolor object!
+  const baseKeySet = new Set<string>();
+  for (const inst of instances) {
+    const parsed = parseEmbeddedInlayPart(inst.partName);
+    if (parsed?.role === 'base') {
+      baseKeySet.add(`${parsed.prefix}::${inst.copyIndex}`);
+    }
+  }
+  const companionMap = new Map<string, PlatePartInstance[]>();
+  const packableInstances: PlatePartInstance[] = [];
+  for (const inst of instances) {
+    const parsed = parseEmbeddedInlayPart(inst.partName);
+    const key = parsed ? `${parsed.prefix}::${inst.copyIndex}` : '';
+    if (parsed?.role === 'inlay' && baseKeySet.has(key)) {
+      const list = companionMap.get(key) ?? [];
+      list.push(inst);
+      companionMap.set(key, list);
+    } else {
+      packableInstances.push(inst);
+    }
+  }
+
   // Largest footprint area first (First-Fit Decreasing)
-  const sorted = [...instances].sort((a, b) => {
+  const sorted = [...packableInstances].sort((a, b) => {
     const areaA = a.partMeta.widthMm * a.partMeta.depthMm;
     const areaB = b.partMeta.widthMm * b.partMeta.depthMm;
     if (Math.abs(areaB - areaA) > 1) return areaB - areaA;
@@ -517,9 +550,34 @@ export function autoArrangePlates(
     }
   }
 
-  const finalized = workingPlates.map((wp, idx) =>
-    finalizePlateFromPlacements(idx + 1, wp.placements, bedMm)
-  );
+  const finalized = workingPlates.map((wp, idx) => {
+    const plate = finalizePlateFromPlacements(idx + 1, wp.placements, bedMm);
+    if (companionMap.size === 0) return plate;
+    const expandedItems: PlatePartInstance[] = [];
+    for (const item of plate.items) {
+      expandedItems.push(item);
+      const parsed = parseEmbeddedInlayPart(item.partName);
+      if (parsed?.role === 'base') {
+        const key = `${parsed.prefix}::${item.copyIndex}`;
+        const companions = companionMap.get(key);
+        if (companions) {
+          for (const comp of companions) {
+            expandedItems.push({
+              ...comp,
+              plateId: plate.plateId,
+              localX: item.localX,
+              localY: item.localY,
+              rotationZDeg: item.rotationZDeg,
+              effectiveWidthMm: item.effectiveWidthMm,
+              effectiveDepthMm: item.effectiveDepthMm,
+              overflowsPlate: item.overflowsPlate,
+            });
+          }
+        }
+      }
+    }
+    return { ...plate, items: expandedItems };
+  });
   return summarizePlan(finalized, bedMm, gapMm, marginMm);
 }
 

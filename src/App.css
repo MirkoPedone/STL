@@ -1551,7 +1551,160 @@ button:disabled {
   display: flex;
   gap: 0.4rem;
   flex-wrap: wrap;
+  align-items: center;
   padding-top: 0.15rem;
+}
+
+.composer-model-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.32rem;
+  padding: 0.28rem 0.48rem;
+  border-radius: 6px;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  color: var(--accent-bright);
+  font-size: 0.72rem;
+  max-width: 210px;
+}
+
+.composer-model-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.composer-model-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  padding: 1px;
+}
+
+.composer-model-remove:hover {
+  color: var(--text-primary);
+}
+
+.att-pill-3d {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  border-color: rgba(56, 189, 248, 0.45);
+  color: var(--accent-bright);
+}
+
+.composer-skill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.26rem;
+  height: 26px;
+  padding: 0 0.5rem;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: rgba(56, 189, 248, 0.08);
+  color: var(--accent-bright);
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.composer-skill-btn:hover,
+.composer-skill-btn.is-open {
+  background: rgba(56, 189, 248, 0.18);
+  border-color: var(--accent-bright);
+}
+
+.composer-skill-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.skills-palette {
+  display: flex;
+  flex-direction: column;
+  gap: 0.28rem;
+  max-height: 230px;
+  overflow-y: auto;
+  padding: 0.42rem;
+  border-radius: 8px;
+  background: #0d131d;
+  border: 1px solid var(--border-strong);
+}
+
+.skills-palette-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.71rem;
+  color: var(--text-secondary);
+  padding: 0 0.2rem 0.18rem;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.skills-palette-header span {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.skill-item-btn {
+  display: flex;
+  flex-direction: column;
+  gap: 0.16rem;
+  text-align: left;
+  padding: 0.38rem 0.48rem;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.02);
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.skill-item-btn:hover {
+  background: rgba(56, 189, 248, 0.1);
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+.skill-item-top {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex-wrap: wrap;
+}
+
+.skill-cmd {
+  font-family: var(--font-mono);
+  font-size: 0.73rem;
+  font-weight: 700;
+  color: var(--accent-bright);
+  background: rgba(56, 189, 248, 0.14);
+  padding: 0.06rem 0.34rem;
+  border-radius: 4px;
+}
+
+.skill-label {
+  font-size: 0.76rem;
+  color: var(--text-primary);
+}
+
+.skill-badge {
+  margin-inline-start: auto;
+  font-size: 0.65rem;
+  color: var(--text-secondary);
+  background: rgba(148, 163, 184, 0.12);
+  padding: 0.06rem 0.36rem;
+  border-radius: 999px;
+}
+
+.skill-desc {
+  font-size: 0.71rem;
+  color: var(--text-secondary);
+  line-height: 1.32;
 }
 
 .composer-thumb {
@@ -2790,6 +2943,19 @@ button:disabled {
   overflow: hidden;
 }
 
+.lightbox-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.lightbox-zoom-readout {
+  min-width: 52px;
+  justify-content: center;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+}
+
 .lightbox-img-wrap {
   flex: 1;
   min-height: 0;
@@ -2797,6 +2963,17 @@ button:disabled {
   align-items: center;
   justify-content: center;
   overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  cursor: zoom-in;
+}
+
+.lightbox-img-wrap.is-zoomed {
+  cursor: grab;
+}
+
+.lightbox-img-wrap.is-dragging {
+  cursor: grabbing;
 }
 
 .lightbox-img-wrap img {
@@ -2807,6 +2984,13 @@ button:disabled {
   object-fit: contain;
   display: block;
   border-radius: 6px;
+  transform-origin: center center;
+  transition: transform 0.06s ease-out;
+  will-change: transform;
+}
+
+.lightbox-img-wrap.is-dragging img {
+  transition: none;
 }
 
 .spin {

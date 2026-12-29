@@ -115,6 +115,12 @@ export const App: React.FC = () => {
   const noticeTimerRef = useRef<number | null>(null);
 
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
+  const [lightboxZoom, setLightboxZoom] = useState<number>(1);
+  const [lightboxPan, setLightboxPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [lightboxDragging, setLightboxDragging] = useState(false);
+  const lightboxDragStartRef = useRef<{ x: number; y: number; panX: number; panY: number } | null>(
+    null
+  );
   const lightboxDialogRef = useRef<HTMLDialogElement | null>(null);
 
   const [browserKey, setBrowserKey] = useState(() => loadBrowserGeminiKey());
@@ -398,10 +404,73 @@ export const App: React.FC = () => {
 
   const openLightbox = (url: string) => {
     setLightboxUrl(url);
+    setLightboxZoom(1);
+    setLightboxPan({ x: 0, y: 0 });
     requestAnimationFrame(() => {
       lightboxDialogRef.current?.showModal();
     });
   };
+
+  const adjustLightboxZoom = (nextZoom: number) => {
+    const clamped = Math.min(5, Math.max(1, Number(nextZoom.toFixed(2))));
+    setLightboxZoom(clamped);
+    if (clamped <= 1) {
+      setLightboxPan({ x: 0, y: 0 });
+    }
+  };
+
+  // Isolate pinch-to-zoom, wheel zoom, and Cmd/Ctrl +/- inside the lightbox modal so the page never zooms
+  useEffect(() => {
+    const dlg = lightboxDialogRef.current;
+    if (!dlg || !lightboxUrl) return;
+
+    const onWheel = (e: WheelEvent) => {
+      if (!dlg.open) return;
+      e.preventDefault();
+      e.stopPropagation();
+      // Trackpad pinch sets ctrlKey=true with smaller deltaY; regular wheel has larger deltaY
+      const factor = e.ctrlKey ? 1 - e.deltaY * 0.01 : e.deltaY < 0 ? 1.12 : 1 / 1.12;
+      setLightboxZoom((prev) => {
+        const next = Math.min(5, Math.max(1, Number((prev * factor).toFixed(3))));
+        if (next <= 1) setLightboxPan({ x: 0, y: 0 });
+        return next;
+      });
+    };
+
+    const onGesture = (e: Event) => {
+      if (!dlg.open) return;
+      e.preventDefault();
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!dlg.open) return;
+      if ((e.metaKey || e.ctrlKey) && ['+', '=', '-', '_', '0'].includes(e.key)) {
+        e.preventDefault();
+        if (e.key === '0') {
+          adjustLightboxZoom(1);
+        } else if (e.key === '+' || e.key === '=') {
+          setLightboxZoom((z) => Math.min(5, Number((z + 0.35).toFixed(2))));
+        } else {
+          setLightboxZoom((z) => {
+            const next = Math.max(1, Number((z - 0.35).toFixed(2)));
+            if (next <= 1) setLightboxPan({ x: 0, y: 0 });
+            return next;
+          });
+        }
+      }
+    };
+
+    dlg.addEventListener('wheel', onWheel, { passive: false });
+    dlg.addEventListener('gesturestart', onGesture, { passive: false } as AddEventListenerOptions);
+    dlg.addEventListener('gesturechange', onGesture, { passive: false } as AddEventListenerOptions);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      dlg.removeEventListener('wheel', onWheel);
+      dlg.removeEventListener('gesturestart', onGesture);
+      dlg.removeEventListener('gesturechange', onGesture);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [lightboxUrl]);
 
   const handleSelectProject = async (id: string) => {
     try {
@@ -874,21 +943,93 @@ export const App: React.FC = () => {
         aria-label="Anteprima ingrandita"
         {...({ closedby: 'any' } as Record<string, string>)}
         onClick={handleDialogBackdropFallback}
+        onClose={() => {
+          setLightboxZoom(1);
+          setLightboxPan({ x: 0, y: 0 });
+          setLightboxDragging(false);
+        }}
       >
         <div className="dialog-header">
           <h2>Ispezione Ingrandita</h2>
-          <button
-            type="button"
-            className="btn-icon-subtle"
-            aria-label="Chiudi anteprima"
-            onClick={() => lightboxDialogRef.current?.close()}
-          >
-            <X size={16} aria-hidden="true" />
-          </button>
+          <div className="lightbox-controls">
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              aria-label="Riduci zoom"
+              disabled={lightboxZoom <= 1}
+              onClick={() => adjustLightboxZoom(lightboxZoom - 0.35)}
+            >
+              −
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-sm lightbox-zoom-readout"
+              title="Ripristina zoom 100%"
+              onClick={() => adjustLightboxZoom(1)}
+            >
+              {Math.round(lightboxZoom * 100)}%
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              aria-label="Aumenta zoom"
+              disabled={lightboxZoom >= 5}
+              onClick={() => adjustLightboxZoom(lightboxZoom + 0.35)}
+            >
+              +
+            </button>
+            <button
+              type="button"
+              className="btn-icon-subtle"
+              aria-label="Chiudi anteprima"
+              onClick={() => lightboxDialogRef.current?.close()}
+            >
+              <X size={16} aria-hidden="true" />
+            </button>
+          </div>
         </div>
         {lightboxUrl && (
-          <div className="lightbox-img-wrap">
-            <img src={lightboxUrl} alt="Anteprima tecnica ingrandita" />
+          <div
+            className={`lightbox-img-wrap ${lightboxZoom > 1 ? 'is-zoomed' : ''} ${
+              lightboxDragging ? 'is-dragging' : ''
+            }`}
+            onDoubleClick={() => adjustLightboxZoom(lightboxZoom > 1.1 ? 1 : 2.25)}
+            onPointerDown={(e) => {
+              if (lightboxZoom <= 1) return;
+              e.currentTarget.setPointerCapture(e.pointerId);
+              setLightboxDragging(true);
+              lightboxDragStartRef.current = {
+                x: e.clientX,
+                y: e.clientY,
+                panX: lightboxPan.x,
+                panY: lightboxPan.y,
+              };
+            }}
+            onPointerMove={(e) => {
+              const start = lightboxDragStartRef.current;
+              if (!start || !lightboxDragging) return;
+              setLightboxPan({
+                x: start.panX + (e.clientX - start.x),
+                y: start.panY + (e.clientY - start.y),
+              });
+            }}
+            onPointerUp={() => {
+              setLightboxDragging(false);
+              lightboxDragStartRef.current = null;
+            }}
+            onPointerCancel={() => {
+              setLightboxDragging(false);
+              lightboxDragStartRef.current = null;
+            }}
+          >
+            <img
+              src={lightboxUrl}
+              alt="Anteprima tecnica ingrandita"
+              draggable={false}
+              style={{
+                transform: `translate3d(${lightboxPan.x}px, ${lightboxPan.y}px, 0) scale(${lightboxZoom})`,
+              }}
+            />
           </div>
         )}
       </dialog>

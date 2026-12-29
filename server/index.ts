@@ -17,10 +17,17 @@ import {
   listProjects,
   loadProject,
   saveProject,
+  saveReferenceModelInspection,
   saveUploadedReferenceImages,
+  saveUploadedReferenceModels,
   type FilamentChoice,
 } from './projectStore.ts';
-import { checkPythonKernelHealth, executeAgentTool, type AgentRunContext } from './toolRegistry.ts';
+import {
+  checkPythonKernelHealth,
+  executeAgentTool,
+  inspectReference3dFile,
+  type AgentRunContext,
+} from './toolRegistry.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -34,8 +41,8 @@ app.use(express.json({ limit: '25mb' }));
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 15 * 1024 * 1024,
-    files: 4,
+    fileSize: 25 * 1024 * 1024,
+    files: 6,
   },
 });
 
@@ -174,7 +181,7 @@ app.get('/api/projects/:id/refs/:fileName', (req, res) => {
 });
 
 // 6. Run Agentic CAD Turn with NDJSON live event streaming
-app.post('/api/agent/run', upload.array('photos', 4), async (req, res) => {
+app.post('/api/agent/run', upload.array('photos', 6), async (req, res) => {
   const message = String(req.body?.message || '').trim();
   const projectId = req.body?.projectId ? String(req.body.projectId).trim() : '';
   const bedX = Math.max(80, Math.min(1000, Number(req.body?.bedX) || 256));
@@ -186,14 +193,20 @@ app.post('/api/agent/run', upload.array('photos', 4), async (req, res) => {
     rawBaseVer && Number.isInteger(rawBaseVer) && rawBaseVer > 0 ? rawBaseVer : undefined;
 
   const multerFiles = (req.files as Express.Multer.File[]) || [];
-  const uploadedImages = multerFiles.map((f) => ({
-    buffer: f.buffer,
-    originalName: f.originalname || 'reference.jpg',
-    mimeType: f.mimetype || 'image/jpeg',
-  }));
+  const is3dRefFile = (f: Express.Multer.File) => /\.(3mf|stl)$/i.test(f.originalname || '');
+  const uploadedModels = multerFiles
+    .filter(is3dRefFile)
+    .map((f) => ({ buffer: f.buffer, originalName: f.originalname || 'reference.3mf' }));
+  const uploadedImages = multerFiles
+    .filter((f) => !is3dRefFile(f))
+    .map((f) => ({
+      buffer: f.buffer,
+      originalName: f.originalname || 'reference.jpg',
+      mimeType: f.mimetype || 'image/jpeg',
+    }));
 
-  if (!message && uploadedImages.length === 0) {
-    res.status(400).json({ error: 'Scrivi una specifica tecnica oppure carica almeno una foto/disegno.' });
+  if (!message && uploadedImages.length === 0 && uploadedModels.length === 0) {
+    res.status(400).json({ error: 'Scrivi una specifica tecnica oppure carica almeno una foto o file .3mf/.stl.' });
     return;
   }
 
@@ -211,6 +224,13 @@ app.post('/api/agent/run', upload.array('photos', 4), async (req, res) => {
   if (uploadedImages.length > 0) {
     const savedRefs = saveUploadedReferenceImages(project.id, uploadedImages);
     savedImageUrls = savedRefs.map((r) => r.url);
+  }
+  if (uploadedModels.length > 0) {
+    const savedModels = saveUploadedReferenceModels(project.id, uploadedModels);
+    for (const sm of savedModels) {
+      const meta = await inspectReference3dFile(sm.filePath);
+      if (meta) saveReferenceModelInspection(sm.filePath, meta);
+    }
   }
 
   res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
@@ -236,6 +256,7 @@ app.post('/api/agent/run', upload.array('photos', 4), async (req, res) => {
       userMessage: message || 'Analizza le immagini allegate e modella il pezzo CAD in scala reale.',
       newImages: uploadedImages,
       newImageUrls: savedImageUrls,
+      newModelNames: uploadedModels.map((m) => m.originalName),
       baseVersion,
       apiKeyOverride: geminiKeyOverride,
       maxSteps,

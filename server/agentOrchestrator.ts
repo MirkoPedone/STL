@@ -6,6 +6,7 @@ import {
   V2_ROOT,
   getVersionDir,
   loadProjectReferenceImages,
+  loadProjectReferenceModels,
   saveProject,
   type AgentToolTraceItem,
   type PrintProfileRecommendation,
@@ -169,6 +170,7 @@ export interface RunAgentTurnParams {
   userMessage: string;
   newImages: Array<{ buffer: Buffer; originalName: string; mimeType: string }>;
   newImageUrls?: string[];
+  newModelNames?: string[];
   baseVersion?: number;
   apiKeyOverride?: string;
   maxSteps?: number;
@@ -176,8 +178,33 @@ export interface RunAgentTurnParams {
   onEvent: (ev: AgentStreamEvent) => void;
 }
 
+function buildSkillDirective(userMessage: string): string {
+  const m = userMessage.trim().match(/^\/([a-z0-9-]+)\b/i);
+  if (!m) return '';
+  const cmd = `/${m[1].toLowerCase()}`;
+  const map: Record<string, string> = {
+    '/segnalibro-ams':
+      'USA SUBITO `trace_image_to_3d` con `base_shape="rect"`, `double_sided_mode="flush_inlay"`, `art_style="auto"`, `image_index=1`, `back_image_index=2` (se presenti 2 foto). Genera 1 unico oggetto multicolore .3MF (Base Estrusore 1 + Intarsio_Fronte e Intarsio_Retro Estrusore 2 a filo). Non chiedere chiarimenti inutili se le misure sono indicate (altrimenti usa default 50×150×2.0 mm).',
+    '/da-3mf':
+      'USA LE DIMENSIONI, SPESSORE E STRUTTURA ESTRATTI DAL FILE .3MF/.STL DI RIFERIMENTO ALLEGATO QUI SOPRA (`widthMm`, `depthMm`, `heightMm`, `looksLikeFlushInlay`). Replica quella stessa base/spessore con `trace_image_to_3d` (`base_shape="rect"`, `double_sided_mode="flush_inlay"` se il riferimento è multicolore/embedded) sostituendo i disegni con le foto allegate (Foto 1 / Foto 2).',
+    '/silhouette':
+      'USA SUBITO `trace_image_to_3d` con `mode="connected"`, `base_shape="none"`, `art_style="auto"`. Genera una sagoma traforata fedele in un unico pezzo robusto con micro-ponticelli automatici.',
+    '/rilievo':
+      'USA SUBITO `trace_image_to_3d` con `mode="relief"`, `art_style="auto"` (`base_shape="rect"` se l’utente chiede una base rettangolare/arrotondata, altrimenti `base_shape="contour"`).',
+    '/segnalibro-2meta':
+      'USA SUBITO `trace_image_to_3d` con `base_shape="rect"`, `double_sided_mode="two_halves"`, `art_style="auto"`, `image_index=1`, `back_image_index=2`. Esporta 2 metà piatte su Z=0 da incollare schiena-a-schiena.',
+    '/meccanico':
+      'USA `compile_build123d` (e `lookup_standard_engineering` se servono fori ISO/inserti/giochi FDM) per modellare il pezzo meccanico B-Rep con quote esatte al millimetro.',
+    '/modifica':
+      'APPLICA UNA MODIFICA CHIRURGICA partendo ESATTAMENTE dal codice/parametri della versione di partenza, toccando SOLO ciò che è richiesto.',
+  };
+  const instruction = map[cmd];
+  if (!instruction) return '';
+  return `\n[SKILL ESPLICITA ATTIVATA DALL'UTENTE: ${cmd}]\nDIRETTIVA VINCOLANTE: ${instruction}\n`;
+}
+
 export async function runCadAgentTurn(params: RunAgentTurnParams): Promise<ProjectRecord> {
-  const { project, userMessage, newImages, newImageUrls, baseVersion, apiKeyOverride, signal, onEvent } = params;
+  const { project, userMessage, newImages, newImageUrls, newModelNames, baseVersion, apiKeyOverride, signal, onEvent } = params;
   const maxSteps = Math.min(10, Math.max(4, params.maxSteps ?? 8));
   const ai = getGeminiClient(apiKeyOverride);
 
@@ -218,6 +245,7 @@ export async function runCadAgentTurn(params: RunAgentTurnParams): Promise<Proje
     timestamp: Date.now(),
     imageNames: newImages.map((i) => i.originalName),
     imageUrls: newImageUrls && newImageUrls.length > 0 ? newImageUrls : undefined,
+    modelNames: newModelNames && newModelNames.length > 0 ? newModelNames : undefined,
   });
   saveProject(project);
 
@@ -360,12 +388,40 @@ export async function runCadAgentTurn(params: RunAgentTurnParams): Promise<Proje
 REGOLA OBBLIGATORIA: l'utente HA GIÀ RISPOSTO al tuo dubbio. NON chiedere ulteriori chiarimenti e NON ripetere mai la domanda. Applica subito la scelta dell'utente alla richiesta originale e procedi immediatamente con la modellazione!\n`
     : '';
 
+  const refModels = loadProjectReferenceModels(project.id);
+  const refModelsBlock =
+    refModels.length > 0
+      ? `\nMODELLI 3D DI RIFERIMENTO ALLEGATI (.3MF / .STL — PASSIVI):\n${refModels
+          .map((rm, idx) => {
+            const insp = rm.inspection;
+            if (!insp) return `- [3D ${idx + 1}] ${rm.originalName}`;
+            const partsStr = Array.isArray(insp.parts)
+              ? (insp.parts as Array<Record<string, unknown>>)
+                  .map(
+                    (p) =>
+                      `${String(p.name)} (Z=${p.relMinZ}..${p.relMaxZ}mm, h=${p.heightMm}mm${
+                        p.extruder ? `, estrusore=${p.extruder}` : ''
+                      })`
+                  )
+                  .join('; ')
+              : '';
+            return `- [3D ${idx + 1}] ${rm.originalName}: ${insp.widthMm}×${insp.depthMm}×${insp.heightMm} mm · ${insp.partCount} parti · ${insp.extruderCount} estrusori${
+              insp.looksLikeFlushInlay
+                ? ` · STRUTTURA EMBEDDED/FLUSH INLAY (profondità intarsio ~${insp.detectedInlayDepthMm ?? 0.4} mm)`
+                : ''
+            }${partsStr ? ` · Dettaglio: ${partsStr}` : ''}`;
+          })
+          .join('\n')}\n`
+      : '';
+
+  const skillDirectiveBlock = buildSkillDirective(userMessage);
+
   const initialPrompt = `PIATTO STAMPANTE TARGET: ${project.bedMm.x} × ${project.bedMm.y} mm
 FILAMENTO SELEZIONATO: ${filamentPromptLine}
-IMMAGINI DI RIFERIMENTO ORIGINALI: ${allRefImages.length} | SCHEDA 4 VISTE ATTUALE ALLEGATA: ${
+IMMAGINI DI RIFERIMENTO ORIGINALI: ${allRefImages.length} | MODELLI 3D DI RIFERIMENTO: ${refModels.length} | SCHEDA 4 VISTE ATTUALE ALLEGATA: ${
     attachedCurrentRender ? `SÌ (v${baseVersionRecord?.version})` : 'NO'
   }
-${versionsChangelogBlock}${paramsBlock}${historyBlock}${currentCodeBlock}${clarificationAnswerBlock}
+${versionsChangelogBlock}${paramsBlock}${historyBlock}${currentCodeBlock}${refModelsBlock}${clarificationAnswerBlock}${skillDirectiveBlock}
 NUOVO MESSAGGIO DELL'UTENTE:
 ${userMessage}
 

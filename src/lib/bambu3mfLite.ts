@@ -8,7 +8,12 @@ import type {
   PrintProfileRecommendation,
 } from '../types';
 import { resolveEffectivePrintSettings } from './filamentProfiles';
-import type { BuildPlateLayout, MultiPlatePlan } from './platePacker';
+import {
+  parseEmbeddedInlayPart,
+  type BuildPlateLayout,
+  type MultiPlatePlan,
+  type PlatePartInstance,
+} from './platePacker';
 
 function escapeXml(str: string): string {
   return str
@@ -220,13 +225,51 @@ export async function exportMultiPlate3mf(
     const plateInstancesXml: string[] = [];
     const plateBboxObjects: Array<{ id: number; name: string; layer_height: number }> = [];
 
-    for (const inst of plate.items) {
-      const cacheKey = `${inst.partMeta.name}::${inst.partMeta.stlUrl}`;
-      const cached = meshCache.get(cacheKey);
-      if (!cached) continue;
+    // Group embedded flush-inlay assemblies (Base + Intarsio_Fronte + Intarsio_Retro)
+    // into ONE single multi-material 3MF <object> with extruder 1 (Base) & extruder 2 (Inlays)!
+    const baseGroups = new Map<string, PlatePartInstance[]>();
+    const groupOrder: Array<{ key: string; name: string; items: PlatePartInstance[]; isAssembly: boolean }> = [];
 
+    for (const inst of plate.items) {
+      const parsed = parseEmbeddedInlayPart(inst.partName);
+      if (parsed) {
+        const gKey = `${parsed.prefix}::${inst.copyIndex}::${inst.localX}::${inst.localY}::${inst.rotationZDeg}`;
+        let list = baseGroups.get(gKey);
+        if (!list) {
+          list = [];
+          baseGroups.set(gKey, list);
+          groupOrder.push({
+            key: gKey,
+            name: inst.copyIndex > 1 ? `${parsed.prefix}_${inst.copyIndex}` : parsed.prefix,
+            items: list,
+            isAssembly: true,
+          });
+        }
+        list.push(inst);
+      } else {
+        groupOrder.push({
+          key: inst.instanceId,
+          name: inst.copyIndex > 1 ? `${inst.partName}_${inst.copyIndex}` : inst.partName,
+          items: [inst],
+          isAssembly: false,
+        });
+      }
+    }
+
+    for (const grp of groupOrder) {
+      const validMembers = grp.items
+        .map((inst) => ({
+          inst,
+          cached: meshCache.get(`${inst.partMeta.name}::${inst.partMeta.stlUrl}`),
+        }))
+        .filter((m): m is { inst: PlatePartInstance; cached: NonNullable<typeof m.cached> } =>
+          Boolean(m.cached)
+        );
+      if (validMembers.length === 0) continue;
+
+      const lead = validMembers[0].inst;
       const partInsp =
-        options?.inspection?.parts?.find((p) => p.name === inst.partName) ?? null;
+        options?.inspection?.parts?.find((p) => p.name === lead.partName) ?? null;
       const eff = resolveEffectivePrintSettings({
         filamentChoice,
         aiProfile: options?.aiProfile,
@@ -236,21 +279,24 @@ export async function exportMultiPlate3mf(
 
       const rootObjId = nextRootObjId++;
       const rootObjUuid = makeUuid(rootObjId * 31 + 2);
-      const compUuid = makeUuid(rootObjId * 31 + 3);
       const itemUuid = makeUuid(rootObjId * 31 + 4);
-      const safeName = escapeXml(
-        inst.copyIndex > 1 ? `${inst.partName}_${inst.copyIndex}` : inst.partName
-      );
+      const safeGroupName = escapeXml(grp.name);
 
-      // Position inside this Bambu plate (origin = front-left 0,0) + multi-plate stride
-      const tx = plateOriginX + bedCenterX + inst.localX;
-      const ty = bedCenterY + inst.localY;
-      const tz = -cached.minZ;
-      const transformStr = buildRotationZTransform(inst.rotationZDeg, tx, ty, tz);
+      // Shared Z grounding for the entire assembly so top inlays stay flush at Z=1.6..2.0!
+      const groupMinZ = Math.min(...validMembers.map((m) => m.cached.minZ));
+      const tx = plateOriginX + bedCenterX + lead.localX;
+      const ty = bedCenterY + lead.localY;
+      const tz = -groupMinZ;
+      const transformStr = buildRotationZTransform(lead.rotationZDeg, tx, ty, tz);
+
+      const componentLines = validMembers.map(({ cached }, mIdx) => {
+        const compUuid = makeUuid(rootObjId * 31 + 10 + mIdx);
+        return `    <component p:path="${cached.partModelPath}" objectid="${cached.subObjectId}" p:UUID="${compUuid}" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>`;
+      });
 
       rootResourceObjects.push(`  <object id="${rootObjId}" p:UUID="${rootObjUuid}" type="model">
    <components>
-    <component p:path="${cached.partModelPath}" objectid="${cached.subObjectId}" p:UUID="${compUuid}" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>
+${componentLines.join('\n')}
    </components>
   </object>`);
 
@@ -258,8 +304,25 @@ export async function exportMultiPlate3mf(
         `  <item objectid="${rootObjId}" p:UUID="${itemUuid}" transform="${transformStr}" printable="1"/>`
       );
 
+      const partSettingBlocks = validMembers.map(({ inst, cached }) => {
+        const parsed = parseEmbeddedInlayPart(inst.partName);
+        const extruderIdx = grp.isAssembly && parsed?.role === 'inlay' ? 2 : 1;
+        const safePartName = escapeXml(
+          inst.copyIndex > 1 ? `${inst.partName}_${inst.copyIndex}` : inst.partName
+        );
+        return `    <part id="${cached.subObjectId}" subtype="normal_part">
+      <metadata key="name" value="${safePartName}"/>
+      <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>
+      <metadata key="source_file" value="${safePartName}.stl"/>
+      <metadata key="source_object_id" value="0"/>
+      <metadata key="source_volume_id" value="0"/>
+      <metadata key="extruder" value="${extruderIdx}"/>
+      <metadata face_count="${cached.faceCount}"/>
+    </part>`;
+      });
+
       modelSettingsObjects.push(`  <object id="${rootObjId}">
-    <metadata key="name" value="${safeName}"/>
+    <metadata key="name" value="${safeGroupName}"/>
     <metadata key="extruder" value="1"/>
     <metadata key="layer_height" value="${eff.layerHeightMm}"/>
     <metadata key="wall_loops" value="${eff.wallLoops}"/>
@@ -268,15 +331,7 @@ export async function exportMultiPlate3mf(
     <metadata key="enable_support" value="${eff.enableSupport ? '1' : '0'}"/>
     <metadata key="support_type" value="${eff.supportType}"/>
     <metadata key="brim_type" value="${eff.brimType}"/>
-    <part id="${cached.subObjectId}" subtype="normal_part">
-      <metadata key="name" value="${safeName}"/>
-      <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>
-      <metadata key="source_file" value="${safeName}.stl"/>
-      <metadata key="source_object_id" value="0"/>
-      <metadata key="source_volume_id" value="0"/>
-      <metadata key="extruder" value="1"/>
-      <metadata face_count="${cached.faceCount}"/>
-    </part>
+${partSettingBlocks.join('\n')}
   </object>`);
 
       plateInstancesXml.push(`    <model_instance>
@@ -291,7 +346,7 @@ export async function exportMultiPlate3mf(
 
       plateBboxObjects.push({
         id: rootObjId,
-        name: inst.copyIndex > 1 ? `${inst.partName}_${inst.copyIndex}` : inst.partName,
+        name: grp.name,
         layer_height: eff.layerHeightMm,
       });
     }

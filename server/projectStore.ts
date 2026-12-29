@@ -75,6 +75,7 @@ export interface ChatTurnRecord {
   timestamp: number;
   imageNames?: string[];
   imageUrls?: string[];
+  modelNames?: string[];
   clarification?: {
     question: string;
     reason?: string;
@@ -276,6 +277,69 @@ export function loadProjectReferenceImages(
       originalName: fileName,
       filePath,
       mimeType,
+    };
+  });
+}
+
+export interface Reference3dModelMeta {
+  fileName: string;
+  originalName: string;
+  filePath: string;
+  inspection?: Record<string, unknown> | null;
+}
+
+export function saveUploadedReferenceModels(
+  projectId: string,
+  models: Array<{ buffer: Buffer; originalName: string }>
+): Array<{ fileName: string; originalName: string; filePath: string }> {
+  const refDir = path.join(getProjectDir(projectId), 'refs_3d');
+  fs.mkdirSync(refDir, { recursive: true });
+  const saved: Array<{ fileName: string; originalName: string; filePath: string }> = [];
+  for (let i = 0; i < models.length; i++) {
+    const m = models[i];
+    const ext = path.extname(m.originalName).toLowerCase() || '.3mf';
+    const safeBase =
+      path.basename(m.originalName, ext).replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 40) || 'ref_model';
+    const fileName = `${Date.now()}_${i}_${safeBase}${ext}`;
+    const filePath = path.join(refDir, fileName);
+    fs.writeFileSync(filePath, m.buffer);
+    saved.push({ fileName, originalName: m.originalName, filePath });
+  }
+  return saved;
+}
+
+export function saveReferenceModelInspection(filePath: string, inspection: Record<string, unknown>): void {
+  try {
+    fs.writeFileSync(`${filePath}.meta.json`, JSON.stringify(inspection, null, 2), 'utf-8');
+  } catch {
+    // ignore cache write failure
+  }
+}
+
+export function loadProjectReferenceModels(projectId: string): Reference3dModelMeta[] {
+  const refDir = path.join(getProjectDir(projectId), 'refs_3d');
+  if (!fs.existsSync(refDir)) return [];
+  const files = fs
+    .readdirSync(refDir)
+    .filter((f) => /\.(3mf|stl)$/i.test(f))
+    .sort()
+    .slice(-4);
+  return files.map((fileName) => {
+    const filePath = path.join(refDir, fileName);
+    let inspection: Record<string, unknown> | null = null;
+    const metaFile = `${filePath}.meta.json`;
+    if (fs.existsSync(metaFile)) {
+      try {
+        inspection = JSON.parse(fs.readFileSync(metaFile, 'utf-8')) as Record<string, unknown>;
+      } catch {
+        inspection = null;
+      }
+    }
+    return {
+      fileName,
+      originalName: fileName.replace(/^\d+_\d+_/, ''),
+      filePath,
+      inspection,
     };
   });
 }

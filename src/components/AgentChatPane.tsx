@@ -4,6 +4,7 @@ import {
   ArrowDown,
   ArrowUp,
   Bot,
+  Box,
   Check,
   ChevronDown,
   Copy,
@@ -16,12 +17,14 @@ import {
   Plus,
   RotateCcw,
   Send,
+  Sparkles,
   Square,
   Trash2,
   User,
   X,
 } from 'lucide-react';
 import type { LiveToolStep, ProjectListItem, ProjectRecord } from '../types';
+import { CAD_SKILLS, type CadSkillDef } from '../lib/cadSkills';
 import {
   loadActiveDraft,
   loadPromptHistory,
@@ -36,7 +39,8 @@ import { BrandLogo } from './BrandLogo';
 interface AttachedFile {
   id: string;
   file: File;
-  previewUrl: string;
+  kind: 'image' | 'model3d';
+  previewUrl?: string;
 }
 
 interface AgentChatPaneProps {
@@ -65,11 +69,16 @@ interface AgentChatPaneProps {
 }
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif|heic|heif|svg)$/i;
+const MODEL_3D_EXT_RE = /\.(3mf|stl)$/i;
 
 function isImageFile(file: File): boolean {
   if (file.type && file.type.startsWith('image/')) return true;
   if (file.name && IMAGE_EXT_RE.test(file.name)) return true;
   return false;
+}
+
+function is3dRefFile(file: File): boolean {
+  return Boolean(file.name && MODEL_3D_EXT_RE.test(file.name));
 }
 
 function normalizePastedImageFile(file: File, idx: number): File {
@@ -393,6 +402,11 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
 
   const [attached, setAttached] = useState<AttachedFile[]>([]);
   const [pendingUserText, setPendingUserText] = useState<string | null>(null);
+  const [pendingUserImages, setPendingUserImages] = useState<
+    Array<{ previewUrl: string; name: string; photoNum: number }>
+  >([]);
+  const [pendingUserModels, setPendingUserModels] = useState<string[]>([]);
+  const [skillsMenuOpen, setSkillsMenuOpen] = useState(false);
   const [dragOverComposer, setDragOverComposer] = useState(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -416,10 +430,15 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
   const projectSelectId = useId();
   const promptInputId = useId();
 
-  // Clear optimistic pending user message once run finishes
+  // Clear optimistic pending user message & revoke temporary preview URLs once run finishes
   useEffect(() => {
     if (!running) {
       setPendingUserText(null);
+      setPendingUserModels([]);
+      setPendingUserImages((prev) => {
+        prev.forEach((img) => URL.revokeObjectURL(img.previewUrl));
+        return [];
+      });
     }
   }, [running]);
 
@@ -496,15 +515,23 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
   };
 
   const addImageFiles = (files: File[]) => {
-    const imgs = files.filter(isImageFile);
-    if (imgs.length === 0) return;
+    const valid = files.filter((f) => isImageFile(f) || is3dRefFile(f));
+    if (valid.length === 0) return;
     setAttached((prev) => {
-      const remaining = Math.max(0, 4 - prev.length);
-      const next = imgs.slice(0, remaining).map((file, idx) => {
+      const remaining = Math.max(0, 6 - prev.length);
+      const next: AttachedFile[] = valid.slice(0, remaining).map((file, idx) => {
+        if (is3dRefFile(file)) {
+          return {
+            id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            file,
+            kind: 'model3d',
+          };
+        }
         const normalized = normalizePastedImageFile(file, idx);
         return {
           id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           file: normalized,
+          kind: 'image',
           previewUrl: URL.createObjectURL(normalized),
         };
       });
@@ -520,8 +547,28 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
   const handleRemoveAttached = (id: string) => {
     setAttached((prev) => {
       const target = prev.find((a) => a.id === id);
-      if (target) URL.revokeObjectURL(target.previewUrl);
+      if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
       return prev.filter((a) => a.id !== id);
+    });
+  };
+
+  const handlePickSkill = (skill: CadSkillDef) => {
+    setSkillsMenuOpen(false);
+    const trimmed = input.trim();
+    // If user already wrote text (other than a partial /cmd), prepend the skill command cleanly
+    if (trimmed && !/^\/[a-z0-9-]*$/i.test(trimmed)) {
+      const withoutOldCmd = trimmed.replace(/^\/[a-z0-9-]+\s*/i, '');
+      setInput(`${skill.command} ${withoutOldCmd}`);
+    } else {
+      setInput(skill.template);
+    }
+    setHistoryCursor(-1);
+    requestAnimationFrame(() => {
+      const ta = textareaRef.current;
+      if (ta) {
+        ta.focus();
+        ta.setSelectionRange(ta.value.length, ta.value.length);
+      }
     });
   };
 
@@ -631,8 +678,23 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
     }
 
     const filesToSend = attached.map((a) => a.file);
-    attached.forEach((a) => URL.revokeObjectURL(a.previewUrl));
+    let imgCounter = 0;
+    const optimisticImgs: Array<{ previewUrl: string; name: string; photoNum: number }> = [];
+    const optimisticModels: string[] = [];
+    for (const a of attached) {
+      if (a.kind === 'model3d') {
+        optimisticModels.push(a.file.name);
+      } else if (a.previewUrl) {
+        imgCounter += 1;
+        optimisticImgs.push({
+          previewUrl: a.previewUrl,
+          name: a.file.name,
+          photoNum: existingPhotoCount + imgCounter,
+        });
+      }
+    }
     setAttached([]);
+    setSkillsMenuOpen(false);
     if (overrideText === undefined) {
       setInput('');
       saveActiveDraft('');
@@ -640,7 +702,12 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
       stashedDraftRef.current = '';
     }
     setShowScrollBottom(false);
-    setPendingUserText(text || (filesToSend.length > 0 ? '[Immagini allegate]' : null));
+    setPendingUserImages((prev) => {
+      prev.forEach((img) => URL.revokeObjectURL(img.previewUrl));
+      return optimisticImgs;
+    });
+    setPendingUserModels(optimisticModels);
+    setPendingUserText(text || (filesToSend.length > 0 ? '[Allegati caricati]' : null));
     onSendMessage(text, filesToSend);
   };
 
@@ -665,11 +732,18 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
       return;
     }
 
-    if (e.key === 'Escape' && historyCursor !== -1) {
-      e.preventDefault();
-      setInput(stashedDraftRef.current);
-      setHistoryCursor(-1);
-      return;
+    if (e.key === 'Escape') {
+      if (skillsMenuOpen) {
+        e.preventDefault();
+        setSkillsMenuOpen(false);
+        return;
+      }
+      if (historyCursor !== -1) {
+        e.preventDefault();
+        setInput(stashedDraftRef.current);
+        setHistoryCursor(-1);
+        return;
+      }
     }
 
     if (e.key === 'ArrowUp' && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
@@ -1047,6 +1121,17 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
                     )
                   )}
 
+                  {turn.modelNames && turn.modelNames.length > 0 && (
+                    <div className="msg-attachments">
+                      {turn.modelNames.map((name, idx) => (
+                        <span key={idx} className="att-pill att-pill-3d">
+                          <Box size={11} aria-hidden="true" />
+                          <span>{name}</span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
                   {/* Compact Antigravity-style Stepper summary inside assistant turns */}
                   {turn.role === 'assistant' &&
                     turn.toolTrace &&
@@ -1197,14 +1282,40 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
             })}
 
           {/* Optimistic user turn immediately visible while AI is thinking */}
-          {running && pendingUserText && (
+          {running && (pendingUserText || pendingUserImages.length > 0 || pendingUserModels.length > 0) && (
             <div className="msg-card msg-user msg-optimistic">
               <div className="msg-header">
                 <User size={13} aria-hidden="true" />
                 <span>Tu</span>
                 <span className="msg-time">ora</span>
               </div>
-              <p className="msg-body">{pendingUserText}</p>
+              {pendingUserImages.length > 0 && (
+                <div className="msg-ref-thumbs">
+                  {pendingUserImages.map((img, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      className="msg-ref-thumb-btn"
+                      onClick={() => onOpenRenderLightbox(img.previewUrl)}
+                      title={`Foto ${img.photoNum} — ${img.name}`}
+                    >
+                      <img src={img.previewUrl} alt={`Foto ${img.photoNum}: ${img.name}`} />
+                      <span className="photo-index-badge">Foto {img.photoNum}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              {pendingUserModels.length > 0 && (
+                <div className="msg-attachments">
+                  {pendingUserModels.map((name, idx) => (
+                    <span key={idx} className="att-pill att-pill-3d">
+                      <Box size={11} aria-hidden="true" />
+                      <span>{name}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+              {pendingUserText && <p className="msg-body">{pendingUserText}</p>}
             </div>
           )}
 
@@ -1327,25 +1438,87 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
 
           {attached.length > 0 && (
             <div className="composer-thumbs">
-              {attached.map((a, idx) => {
-                const photoNum = existingPhotoCount + idx + 1;
-                return (
-                  <div key={a.id} className="composer-thumb">
-                    <img src={a.previewUrl} alt={`Foto ${photoNum}: ${a.file.name}`} />
-                    <span className="photo-index-badge">Foto {photoNum}</span>
-                    <button
-                      type="button"
-                      className="btn-remove-thumb"
-                      aria-label={`Rimuovi Foto ${photoNum} (${a.file.name})`}
-                      onClick={() => handleRemoveAttached(a.id)}
-                    >
-                      <X size={11} aria-hidden="true" />
-                    </button>
-                  </div>
-                );
-              })}
+              {(() => {
+                let imgSeq = 0;
+                return attached.map((a) => {
+                  if (a.kind === 'model3d') {
+                    return (
+                      <div key={a.id} className="composer-model-chip" title={`Template 3D: ${a.file.name}`}>
+                        <Box size={13} aria-hidden="true" />
+                        <span className="composer-model-name">{a.file.name}</span>
+                        <button
+                          type="button"
+                          className="composer-model-remove"
+                          aria-label={`Rimuovi ${a.file.name}`}
+                          onClick={() => handleRemoveAttached(a.id)}
+                        >
+                          <X size={11} aria-hidden="true" />
+                        </button>
+                      </div>
+                    );
+                  }
+                  imgSeq += 1;
+                  const photoNum = existingPhotoCount + imgSeq;
+                  return (
+                    <div key={a.id} className="composer-thumb">
+                      <img src={a.previewUrl} alt={`Foto ${photoNum}: ${a.file.name}`} />
+                      <span className="photo-index-badge">Foto {photoNum}</span>
+                      <button
+                        type="button"
+                        className="btn-remove-thumb"
+                        aria-label={`Rimuovi Foto ${photoNum} (${a.file.name})`}
+                        onClick={() => handleRemoveAttached(a.id)}
+                      >
+                        <X size={11} aria-hidden="true" />
+                      </button>
+                    </div>
+                  );
+                });
+              })()}
             </div>
           )}
+
+          {/* Slash-command Skills Palette (/...) */}
+          {!running &&
+            (skillsMenuOpen || /^\/[a-z0-9-]*$/i.test(input.trim())) && (
+              <div className="skills-palette scroller-thin" role="listbox" aria-label="Skill e comandi CAD">
+                <div className="skills-palette-header">
+                  <span>
+                    <Sparkles size={12} aria-hidden="true" /> Skill disponibili (<code>/...</code>)
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-icon-subtle"
+                    aria-label="Chiudi menu skill"
+                    onClick={() => setSkillsMenuOpen(false)}
+                  >
+                    <X size={12} aria-hidden="true" />
+                  </button>
+                </div>
+                {CAD_SKILLS.filter((sk) => {
+                  const q = input.trim().toLowerCase();
+                  if (!q.startsWith('/')) return true;
+                  return (
+                    sk.command.includes(q) ||
+                    sk.label.toLowerCase().includes(q.slice(1))
+                  );
+                }).map((sk) => (
+                  <button
+                    key={sk.command}
+                    type="button"
+                    className="skill-item-btn"
+                    onClick={() => handlePickSkill(sk)}
+                  >
+                    <div className="skill-item-top">
+                      <code className="skill-cmd">{sk.command}</code>
+                      <strong className="skill-label">{sk.label}</strong>
+                      <span className="skill-badge">{sk.badge}</span>
+                    </div>
+                    <span className="skill-desc">{sk.description}</span>
+                  </button>
+                ))}
+              </div>
+            )}
 
           <label htmlFor={promptInputId} className="visually-hidden">
             Specifica CAD o richiesta di modifica
@@ -1388,7 +1561,7 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/*"
+                accept="image/*,.3mf,.stl"
                 multiple
                 className="visually-hidden"
                 onChange={(e) => {
@@ -1400,12 +1573,23 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
                 type="button"
                 className="composer-icon-btn"
                 onClick={() => fileInputRef.current?.click()}
-                disabled={running || attached.length >= 4}
-                title="Allega disegno tecnico o foto (oppure incolla con Cmd+V)"
-                aria-label="Allega immagine"
+                disabled={running || attached.length >= 6}
+                title="Allega foto, disegni o file .3mf/.stl di riferimento (oppure Cmd+V / drag & drop)"
+                aria-label="Allega immagine o file 3D"
               >
                 <ImagePlus size={15} aria-hidden="true" />
                 {attached.length > 0 && <span className="composer-badge">{attached.length}</span>}
+              </button>
+
+              <button
+                type="button"
+                className={`composer-skill-btn ${skillsMenuOpen ? 'is-open' : ''}`}
+                onClick={() => setSkillsMenuOpen((v) => !v)}
+                disabled={running}
+                title="Apri elenco skill /... (segnalibro AMS, silhouette, da .3MF, rilievo, meccanico)"
+              >
+                <Sparkles size={12} aria-hidden="true" />
+                <span>/ Skill</span>
               </button>
 
               <div className="history-arrows-group" role="group" aria-label="Cronologia prompt e bozze">
