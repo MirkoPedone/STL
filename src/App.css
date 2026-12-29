@@ -1235,12 +1235,33 @@ button:disabled {
   gap: 0.4rem;
 }
 
+.clarification-box.is-answered {
+  background: rgba(148, 163, 184, 0.06);
+  border-color: var(--border-subtle);
+  opacity: 0.88;
+}
+
 .clarif-title {
   display: flex;
   align-items: center;
   gap: 0.35rem;
   color: var(--warn-text);
   font-size: 0.8rem;
+}
+
+.clarification-box.is-answered .clarif-title {
+  color: var(--ok-text, #4ade80);
+}
+
+.clarif-answered-badge {
+  margin-inline-start: auto;
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 0.1rem 0.42rem;
+  border-radius: 999px;
+  background: rgba(74, 222, 128, 0.14);
+  border: 1px solid rgba(74, 222, 128, 0.35);
+  color: #4ade80;
 }
 
 .clarif-reason {
@@ -1266,6 +1287,51 @@ button:disabled {
   justify-content: flex-start;
   text-align: left;
   white-space: normal;
+  gap: 0.35rem;
+}
+
+.clarif-opt-btn:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.clarif-opt-btn.is-chosen:disabled {
+  opacity: 1;
+  border-color: rgba(74, 222, 128, 0.55);
+  background: rgba(74, 222, 128, 0.12);
+  color: var(--text-primary);
+}
+
+.clarif-chosen-icon {
+  flex-shrink: 0;
+  color: #4ade80;
+}
+
+.clarif-custom-row {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin-top: 0.15rem;
+}
+
+.clarif-custom-input {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  padding: 0.36rem 0.55rem;
+  font-size: 0.79rem;
+  color: var(--text-primary);
+  outline: none;
+}
+
+.clarif-custom-input:focus {
+  border-color: var(--accent-bright);
+}
+
+.clarif-custom-send {
+  flex-shrink: 0;
 }
 
 .live-status-text {

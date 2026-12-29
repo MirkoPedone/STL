@@ -325,12 +325,35 @@ export async function runCadAgentTurn(params: RunAgentTurnParams): Promise<Proje
       ? 'AUTO (scegli e consiglia tu il filamento migliore tra PLA, PETG, ABS, ASA, TPU, PETG-CF in base all’uso del pezzo e alla stampante!)'
       : `${filamentSetting} (scelto dall'utente — adatta giochi/pareti/brim a questo materiale e segnala eventuali incompatibilità con la stampante)`;
 
+  // Detect if the user is directly answering an immediately preceding clarification question
+  const lastPriorMsg = allPriorMessages[allPriorMessages.length - 1];
+  const isAnsweringClarification = Boolean(
+    lastPriorMsg && lastPriorMsg.role === 'assistant' && lastPriorMsg.clarification
+  );
+  let preClarificationUserMsg: ProjectRecord['messages'][number] | undefined;
+  if (isAnsweringClarification) {
+    for (let i = allPriorMessages.length - 2; i >= 0; i--) {
+      if (allPriorMessages[i].role === 'user') {
+        preClarificationUserMsg = allPriorMessages[i];
+        break;
+      }
+    }
+  }
+
+  const clarificationAnswerBlock = isAnsweringClarification
+    ? `\n⚠️ RISPOSTA DELL'UTENTE AL TUO CHIARIMENTO PRECEDENTE (VINCOLANTE):
+- Richiesta originale dell'utente prima del chiarimento: ${preClarificationUserMsg?.text || '(vedi cronologia)'}
+- Domanda che avevi appena posto: ${lastPriorMsg.clarification?.question || lastPriorMsg.text}
+- Risposta scelta/scritta dall'utente: ${userMessage}
+REGOLA OBBLIGATORIA: l'utente HA GIÀ RISPOSTO al tuo dubbio. NON chiedere ulteriori chiarimenti e NON ripetere mai la domanda. Applica subito la scelta dell'utente alla richiesta originale e procedi immediatamente con la modellazione!\n`
+    : '';
+
   const initialPrompt = `PIATTO STAMPANTE TARGET: ${project.bedMm.x} × ${project.bedMm.y} mm
 FILAMENTO SELEZIONATO: ${filamentPromptLine}
 IMMAGINI DI RIFERIMENTO ORIGINALI: ${allRefImages.length} | SCHEDA 4 VISTE ATTUALE ALLEGATA: ${
     attachedCurrentRender ? `SÌ (v${baseVersionRecord?.version})` : 'NO'
   }
-${versionsChangelogBlock}${paramsBlock}${historyBlock}${currentCodeBlock}
+${versionsChangelogBlock}${paramsBlock}${historyBlock}${currentCodeBlock}${clarificationAnswerBlock}
 NUOVO MESSAGGIO DELL'UTENTE:
 ${userMessage}
 
@@ -381,6 +404,12 @@ Procedi seguendo rigorosamente il workflow ingegneristico (${
     });
 
     // Call Gemini with automatic model fallback on 404/429/503
+    // Hard-guard: when the user just answered a clarification, strip ask_user_clarification
+    // from the tool list so the model CANNOT loop on the same question!
+    const activeToolDeclarations = isAnsweringClarification
+      ? AGENT_TOOL_DECLARATIONS.filter((t) => t.name !== 'ask_user_clarification')
+      : AGENT_TOOL_DECLARATIONS;
+
     let response;
     while (true) {
       modelUsed = candidateModels[activeModelIdx];
@@ -388,7 +417,7 @@ Procedi seguendo rigorosamente il workflow ingegneristico (${
         const config: Record<string, unknown> = {
           systemInstruction: AGENT_SYSTEM_INSTRUCTION,
           temperature: 0.15,
-          tools: [{ functionDeclarations: AGENT_TOOL_DECLARATIONS }],
+          tools: [{ functionDeclarations: activeToolDeclarations }],
         };
         if (/gemini-3/i.test(modelUsed)) {
           config.thinkingConfig = { thinkingLevel: ThinkingLevel.MEDIUM };

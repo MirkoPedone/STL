@@ -327,6 +327,7 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
   const [dragOverComposer, setDragOverComposer] = useState(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [clarifCustomInputs, setClarifCustomInputs] = useState<Record<string, string>>({});
 
   // Project rename & safe 2-step delete states
   const [isRenaming, setIsRenaming] = useState(false);
@@ -828,9 +829,22 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
           )}
 
           {!hydrating &&
-            messages.map((turn) => {
+            messages.map((turn, msgIdx) => {
               const isViewedVersion =
                 typeof turn.version === 'number' && viewedVersion === turn.version;
+              const nextUserTurn = turn.clarification
+                ? messages.slice(msgIdx + 1).find((m) => m.role === 'user')
+                : undefined;
+              const isLatestMsg = msgIdx === messages.length - 1;
+              const isClarifAnswered = Boolean(
+                turn.clarification &&
+                  (nextUserTurn || (running && pendingUserText !== null && isLatestMsg))
+              );
+              const answeredText = (
+                nextUserTurn?.text ||
+                (running && isLatestMsg ? pendingUserText || '' : '')
+              ).trim();
+              const customDraft = clarifCustomInputs[turn.id] ?? '';
               return (
                 <div key={turn.id} className={`msg-card msg-${turn.role}`}>
                   <div className="msg-header">
@@ -940,10 +954,25 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
 
                   {/* Clarification interactive card */}
                   {turn.clarification ? (
-                    <div className="clarification-box">
+                    <div
+                      className={`clarification-box ${
+                        isClarifAnswered ? 'is-answered' : ''
+                      }`}
+                    >
                       <div className="clarif-title">
-                        <HelpCircle size={15} aria-hidden="true" />
-                        <strong>Chiarimento richiesto prima di modellare</strong>
+                        {isClarifAnswered ? (
+                          <Check size={15} aria-hidden="true" />
+                        ) : (
+                          <HelpCircle size={15} aria-hidden="true" />
+                        )}
+                        <strong>
+                          {isClarifAnswered
+                            ? 'Chiarimento risposto'
+                            : 'Chiarimento richiesto prima di modellare'}
+                        </strong>
+                        {isClarifAnswered && (
+                          <span className="clarif-answered-badge">Risposto</span>
+                        )}
                       </div>
                       {turn.clarification.reason && (
                         <p className="clarif-reason">{turn.clarification.reason}</p>
@@ -952,19 +981,88 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
                       {turn.clarification.options &&
                         turn.clarification.options.length > 0 && (
                           <div className="clarif-options">
-                            {turn.clarification.options.map((opt, idx) => (
-                              <button
-                                key={idx}
-                                type="button"
-                                className="btn-secondary btn-sm clarif-opt-btn"
-                                disabled={running}
-                                onClick={() => submitCurrent(opt)}
-                              >
-                                {opt}
-                              </button>
-                            ))}
+                            {turn.clarification.options.map((opt, idx) => {
+                              const isChosen =
+                                isClarifAnswered &&
+                                answeredText.toLowerCase() === opt.trim().toLowerCase();
+                              return (
+                                <button
+                                  key={idx}
+                                  type="button"
+                                  className={`btn-secondary btn-sm clarif-opt-btn ${
+                                    isChosen ? 'is-chosen' : ''
+                                  }`}
+                                  disabled={running || isClarifAnswered}
+                                  aria-pressed={isChosen || undefined}
+                                  onClick={() => {
+                                    if (running || isClarifAnswered) return;
+                                    submitCurrent(opt);
+                                  }}
+                                >
+                                  {isChosen && (
+                                    <Check
+                                      size={13}
+                                      className="clarif-chosen-icon"
+                                      aria-hidden="true"
+                                    />
+                                  )}
+                                  <span>{opt}</span>
+                                </button>
+                              );
+                            })}
                           </div>
                         )}
+
+                      {!isClarifAnswered && (
+                        <div className="clarif-custom-row">
+                          <input
+                            type="text"
+                            className="clarif-custom-input"
+                            placeholder="Oppure scrivi la tua risposta personalizzata..."
+                            value={customDraft}
+                            disabled={running}
+                            aria-label="Risposta personalizzata al chiarimento"
+                            onChange={(e) =>
+                              setClarifCustomInputs((prev) => ({
+                                ...prev,
+                                [turn.id]: e.target.value,
+                              }))
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && !e.shiftKey) {
+                                e.preventDefault();
+                                if (e.nativeEvent.isComposing) return;
+                                const trimmed = customDraft.trim();
+                                if (trimmed && !running) {
+                                  setClarifCustomInputs((prev) => ({
+                                    ...prev,
+                                    [turn.id]: '',
+                                  }));
+                                  submitCurrent(trimmed);
+                                }
+                              }
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="btn-primary btn-sm clarif-custom-send"
+                            disabled={running || !customDraft.trim()}
+                            onClick={() => {
+                              const trimmed = customDraft.trim();
+                              if (!trimmed || running) return;
+                              setClarifCustomInputs((prev) => ({
+                                ...prev,
+                                [turn.id]: '',
+                              }));
+                              submitCurrent(trimmed);
+                            }}
+                            aria-label="Invia risposta personalizzata"
+                          >
+                            <Send size={12} aria-hidden="true" />
+                            <span>Invia</span>
+                          </button>
+                        </div>
+                      )}
                     </div>
                   ) : turn.role === 'assistant' ? (
                     <FormattedMessageText text={turn.text} />
