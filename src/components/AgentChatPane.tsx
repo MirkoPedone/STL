@@ -64,6 +64,75 @@ interface AgentChatPaneProps {
   onOpenRenderLightbox: (url: string) => void;
 }
 
+const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif|heic|heif|svg)$/i;
+
+function isImageFile(file: File): boolean {
+  if (file.type && file.type.startsWith('image/')) return true;
+  if (file.name && IMAGE_EXT_RE.test(file.name)) return true;
+  return false;
+}
+
+function normalizePastedImageFile(file: File, idx: number): File {
+  if (file.name && IMAGE_EXT_RE.test(file.name)) return file;
+  const extFromMime = (file.type || 'image/png').split('/')[1]?.split(';')[0] || 'png';
+  const ext = extFromMime === 'jpeg' ? 'jpg' : extFromMime.replace(/[^a-z0-9]/gi, '') || 'png';
+  return new File([file], `incollata_${Date.now()}_${idx + 1}.${ext}`, {
+    type: file.type || `image/${ext === 'jpg' ? 'jpeg' : ext}`,
+    lastModified: Date.now(),
+  });
+}
+
+function extractImagesFromClipboard(clipboardData: DataTransfer | null): File[] {
+  if (!clipboardData) return [];
+  const collected: File[] = [];
+  const seen = new Set<string>();
+
+  const pushUnique = (f: File) => {
+    if (!isImageFile(f)) return;
+    const key = `${f.name}:${f.size}:${f.type}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    collected.push(normalizePastedImageFile(f, collected.length));
+  };
+
+  // 1. Standard clipboardData.items (screenshots, Copy Image in Chrome/Firefox/macOS)
+  for (const item of Array.from(clipboardData.items ?? [])) {
+    if (item.kind === 'file') {
+      const f = item.getAsFile();
+      if (f) pushUnique(f);
+    }
+  }
+
+  // 2. Fallback clipboardData.files (Finder Cmd+C on photo files / Safari)
+  for (const f of Array.from(clipboardData.files ?? [])) {
+    pushUnique(f);
+  }
+
+  // 3. Fallback data:image/... inside text/html (some rich editors / web apps)
+  if (collected.length === 0) {
+    const html = clipboardData.getData('text/html');
+    const dataUriMatch = html?.match(/src=["'](data:image\/([a-zA-Z0-9+.-]+);base64,([^"']+))["']/i);
+    if (dataUriMatch) {
+      try {
+        const mimeSub = dataUriMatch[2].toLowerCase();
+        const b64 = dataUriMatch[3];
+        const binStr = atob(b64);
+        const bytes = new Uint8Array(binStr.length);
+        for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+        const ext = mimeSub === 'jpeg' ? 'jpg' : mimeSub.replace(/[^a-z0-9]/g, '') || 'png';
+        const blobFile = new File([bytes], `incollata_${Date.now()}.${ext}`, {
+          type: `image/${mimeSub}`,
+        });
+        collected.push(blobFile);
+      } catch {
+        // ignore malformed data URI
+      }
+    }
+  }
+
+  return collected;
+}
+
 const EXAMPLE_PROMPTS = [
   {
     title: 'Tagliapalle Dango Cutter Ø36',
@@ -427,15 +496,18 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
   };
 
   const addImageFiles = (files: File[]) => {
-    const imgs = files.filter((f) => f.type.startsWith('image/'));
+    const imgs = files.filter(isImageFile);
     if (imgs.length === 0) return;
     setAttached((prev) => {
       const remaining = Math.max(0, 4 - prev.length);
-      const next = imgs.slice(0, remaining).map((file) => ({
-        id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        file,
-        previewUrl: URL.createObjectURL(file),
-      }));
+      const next = imgs.slice(0, remaining).map((file, idx) => {
+        const normalized = normalizePastedImageFile(file, idx);
+        return {
+          id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          file: normalized,
+          previewUrl: URL.createObjectURL(normalized),
+        };
+      });
       return [...prev, ...next];
     });
   };
@@ -626,18 +698,36 @@ export const AgentChatPane: React.FC<AgentChatPaneProps> = ({
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const items = Array.from(e.clipboardData?.items ?? []);
-    const pastedImages: File[] = [];
-    for (const item of items) {
-      if (item.kind === 'file' && item.type.startsWith('image/')) {
-        const f = item.getAsFile();
-        if (f) pastedImages.push(f);
-      }
-    }
+    if (running) return;
+    const pastedImages = extractImagesFromClipboard(e.clipboardData);
     if (pastedImages.length > 0) {
+      // Prevent pasting filename garbage (e.g. Finder Cmd+C) when an image is present
+      const plainText = (e.clipboardData?.getData('text/plain') || '').trim();
+      const looksLikeOnlyFilename =
+        !plainText || pastedImages.some((f) => plainText === f.name || IMAGE_EXT_RE.test(plainText));
+      if (looksLikeOnlyFilename) {
+        e.preventDefault();
+      }
       addImageFiles(pastedImages);
     }
   };
+
+  // Global Cmd+V / Ctrl+V image paste anywhere in the app (even when textarea is not focused)
+  useEffect(() => {
+    const onWindowPaste = (e: ClipboardEvent) => {
+      if (running) return;
+      // Textarea has its own onPaste handler — skip to avoid double-attaching
+      if (e.target === textareaRef.current) return;
+      const pastedImages = extractImagesFromClipboard(e.clipboardData);
+      if (pastedImages.length > 0) {
+        e.preventDefault();
+        addImageFiles(pastedImages);
+        textareaRef.current?.focus();
+      }
+    };
+    window.addEventListener('paste', onWindowPaste);
+    return () => window.removeEventListener('paste', onWindowPaste);
+  }, [running]);
 
   const messages = project?.messages ?? [];
   const activeHistoryEntry =
