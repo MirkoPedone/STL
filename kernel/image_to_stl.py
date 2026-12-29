@@ -70,6 +70,7 @@ def load_binary_mask(
     threshold: int | None = None,
     invert: bool | None = None,
     art_style: str = "auto",
+    detail_level: str = "normal",
     max_dim_px: int = 1600,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """
@@ -120,19 +121,27 @@ def load_binary_mask(
     border_is_dark = float(np.median(border)) < t
 
     if resolved_style == "lineart":
-        # Adaptive local contrast extraction: captures thin dark outlines and shading accents
-        # cleanly even across pastel/watercolor fills on light backgrounds!
+        # Adaptive local contrast extraction: captures crisp outlines across pastel/color/scenic images
         gray_f = gray.astype(np.float32)
-        sigma = max(4.0, min(h, w) * 0.0085)
-        local_bg = ndimage.gaussian_filter(gray_f, sigma=sigma)
-        diff = local_bg - gray_f
-        # Capture crisp strokes (local darker than neighborhood) + deep dark accents
-        mask = ((diff > 13.0) & (gray < 240)) | (gray < 105)
-        # Remove isolated 1px noise speckles, then gently thicken thin hairlines so FDM prints them cleanly
-        mask = ndimage.binary_opening(mask, iterations=1)
-        # Slight dilation (1-2 px depending on image size) for crisp printable stroke width
-        dil_iters = 2 if max(h, w) >= 900 else 1
-        mask = ndimage.binary_dilation(mask, iterations=dil_iters)
+        if detail_level == "simplified":
+            # Pre-smooth textures (foliage, clouds, shading) for clean 0.4 mm FDM nozzle printing
+            gray_f = ndimage.gaussian_filter(gray_f, sigma=max(1.8, min(h, w) * 0.0025))
+            sigma = max(6.0, min(h, w) * 0.014)
+            local_bg = ndimage.gaussian_filter(gray_f, sigma=sigma)
+            diff = local_bg - gray_f
+            mask = ((diff > 18.0) & (gray_f < 225)) | (gray_f < 85)
+            mask = ndimage.binary_opening(mask, iterations=2)
+            mask = ndimage.binary_closing(mask, iterations=1)
+            dil_iters = 3 if max(h, w) >= 900 else 2
+            mask = ndimage.binary_dilation(mask, iterations=dil_iters)
+        else:
+            sigma = max(4.0, min(h, w) * 0.0085)
+            local_bg = ndimage.gaussian_filter(gray_f, sigma=sigma)
+            diff = local_bg - gray_f
+            mask = ((diff > 13.0) & (gray < 240)) | (gray < 105)
+            mask = ndimage.binary_opening(mask, iterations=1)
+            dil_iters = 2 if max(h, w) >= 900 else 1
+            mask = ndimage.binary_dilation(mask, iterations=dil_iters)
         used_invert = False
     else:
         if invert is None:
@@ -436,6 +445,7 @@ def trace_image_to_centered_polygons(
     fit_height_mm: float | None,
     mode: str,
     art_style: str = "auto",
+    detail_level: str = "normal",
     min_island_area_mm2: float = 2.5,
     min_hole_area_mm2: float = 0.4,
     bridge_width_mm: float = 1.2,
@@ -449,6 +459,7 @@ def trace_image_to_centered_polygons(
         threshold=threshold,
         invert=invert,
         art_style=art_style,
+        detail_level=detail_level,
     )
     crop_w = float(img_meta["croppedWidthPx"])
     crop_h = float(img_meta["croppedHeightPx"])
@@ -468,13 +479,16 @@ def trace_image_to_centered_polygons(
         raise ValueError(f"Impossibile estrarre contorni vettoriali da {image_path.name}.")
 
     clean_mode = "raw" if mode == "relief" else mode
+    eff_min_island = max(min_island_area_mm2, 1.4) if detail_level == "simplified" else min_island_area_mm2
+    eff_min_hole = max(min_hole_area_mm2, 0.7) if detail_level == "simplified" else min_hole_area_mm2
+    eff_simplify = 0.16 if detail_level == "simplified" else (0.07 if img_meta["artStyleUsed"] == "lineart" else 0.08)
     cleaned_polys, clean_stats = clean_and_connect_polygons(
         polys,
         mode=clean_mode,
-        min_island_area_mm2=min_island_area_mm2,
-        min_hole_area_mm2=min_hole_area_mm2,
+        min_island_area_mm2=eff_min_island,
+        min_hole_area_mm2=eff_min_hole,
         bridge_width_mm=bridge_width_mm,
-        simplify_tol_mm=0.07 if img_meta["artStyleUsed"] == "lineart" else 0.08,
+        simplify_tol_mm=eff_simplify,
     )
 
     union_all = unary_union(cleaned_polys)
@@ -851,6 +865,7 @@ def convert_image_to_3d(
     thickness_mm: float = 2.0,
     mode: str = "connected",
     art_style: str = "auto",
+    detail_level: str = "normal",
     base_shape: str = "auto",
     base_thickness_mm: float = 0.8,
     base_margin_mm: float = 1.5,
@@ -900,6 +915,7 @@ def convert_image_to_3d(
             fit_height_mm=fit_h,
             mode="relief",
             art_style=art_style,
+            detail_level=detail_level,
             min_island_area_mm2=0.35,
             min_hole_area_mm2=0.25,
             threshold=threshold,
@@ -917,6 +933,7 @@ def convert_image_to_3d(
                 fit_height_mm=fit_h,
                 mode="relief",
                 art_style=art_style,
+                detail_level=detail_level,
                 min_island_area_mm2=0.35,
                 min_hole_area_mm2=0.25,
                 threshold=threshold,
@@ -1011,6 +1028,7 @@ def convert_image_to_3d(
             fit_height_mm=target_height_mm,
             mode="relief" if resolved_base == "contour" else mode,
             art_style=art_style,
+            detail_level=detail_level,
             min_island_area_mm2=0.6 if resolved_base == "contour" else min_island_area_mm2,
             min_hole_area_mm2=min_hole_area_mm2,
             bridge_width_mm=bridge_width_mm,
@@ -1078,6 +1096,12 @@ def main() -> int:
         help="auto=detect color illustration vs B&W stencil, silhouette=Otsu, lineart=adaptive outline extraction.",
     )
     parser.add_argument(
+        "--detail-level",
+        choices=["normal", "simplified"],
+        default="normal",
+        help="normal=preserve fine lines, simplified=heavier smoothing and thicker lines for 0.4mm FDM nozzles on detailed/scenic photos.",
+    )
+    parser.add_argument(
         "--base-shape",
         choices=["auto", "none", "contour", "rect"],
         default="auto",
@@ -1120,6 +1144,7 @@ def main() -> int:
             thickness_mm=args.thickness_mm,
             mode=args.mode,
             art_style=args.art_style,
+            detail_level=args.detail_level,
             base_shape=args.base_shape,
             double_sided_mode=args.double_sided_mode,
             base_thickness_mm=args.base_thickness_mm,

@@ -184,7 +184,7 @@ function buildSkillDirective(userMessage: string): string {
   const cmd = `/${m[1].toLowerCase()}`;
   const map: Record<string, string> = {
     '/segnalibro-ams':
-      'USA SUBITO `trace_image_to_3d` con `base_shape="rect"`, `double_sided_mode="flush_inlay"`, `art_style="auto"`, `image_index=1`, `back_image_index=2` (se presenti 2 foto). Genera 1 unico oggetto multicolore .3MF (Base Estrusore 1 + Intarsio_Fronte e Intarsio_Retro Estrusore 2 a filo). Non chiedere chiarimenti inutili se le misure sono indicate (altrimenti usa default 50×150×2.0 mm).',
+      'USA SUBITO `trace_image_to_3d` con `base_shape="rect"`, `double_sided_mode="flush_inlay"`, `art_style="auto"`, `image_index=1`, `back_image_index=2` (se presenti 2 foto). Usa `detail_level="simplified"` se l’utente chiede di semplificare dettagli o adattare a ugello 0.4 mm. Genera 1 unico oggetto multicolore .3MF (Base Estrusore 1 + Intarsio_Fronte e Intarsio_Retro Estrusore 2 a filo). Non chiedere chiarimenti inutili se le misure sono indicate (altrimenti usa default 50×150×2.0 mm).',
     '/da-3mf':
       'USA LE DIMENSIONI, SPESSORE E STRUTTURA ESTRATTI DAL FILE .3MF/.STL DI RIFERIMENTO ALLEGATO QUI SOPRA (`widthMm`, `depthMm`, `heightMm`, `looksLikeFlushInlay`). Replica quella stessa base/spessore con `trace_image_to_3d` (`base_shape="rect"`, `double_sided_mode="flush_inlay"` se il riferimento è multicolore/embedded) sostituendo i disegni con le foto allegate (Foto 1 / Foto 2).',
     '/silhouette':
@@ -255,16 +255,36 @@ export async function runCadAgentTurn(params: RunAgentTurnParams): Promise<Proje
 
   if (allRefImages.length > 0) {
     const imgIndexList = allRefImages
-      .map((img, idx) => `Foto ${idx + 1} (${img.originalName})`)
+      .map((img, idx) => `Foto ${idx + 1} (${img.originalName.replace(/^\d+_\d+_/, '')})`)
       .join(', ');
     initialParts.push({
-      text: `[IMMAGINI DI RIFERIMENTO ALLEGATE DALL'UTENTE (${allRefImages.length}): ${imgIndexList}. Se l'utente cita "foto N", "img N" o "immagine N", corrisponde esattamente a [FOTO N / IMG N] qui sotto.]`,
+      text: `[IMMAGINI DI RIFERIMENTO DEL PROGETTO (${allRefImages.length} totali): ${imgIndexList}. Se l'utente cita "foto N", "img N" o "immagine N", passa image_index=N (o back_image_index=N) a trace_image_to_3d.]`,
     });
-    for (let i = 0; i < allRefImages.length; i++) {
+
+    // Attach at most 4 images as inlineData to keep Gemini requests fast (<2 MB) even with 10+ project photos:
+    // prioritize explicitly mentioned "foto N"/"img N" + the newest uploaded photos!
+    const selectedIndices = new Set<number>();
+    const mentionRe = /(?:foto|img|immagine|image)\s*#?\s*(\d{1,2})\b/gi;
+    let mm: RegExpExecArray | null;
+    while ((mm = mentionRe.exec(userMessage)) !== null) {
+      const idx0 = Number(mm[1]) - 1;
+      if (idx0 >= 0 && idx0 < allRefImages.length) selectedIndices.add(idx0);
+    }
+    const newCount = Math.max(1, newImages.length);
+    for (let i = Math.max(0, allRefImages.length - newCount); i < allRefImages.length; i++) {
+      selectedIndices.add(i);
+    }
+    // Fill up to 3-4 most recent if room remains
+    for (let i = allRefImages.length - 1; i >= 0 && selectedIndices.size < 4; i--) {
+      selectedIndices.add(i);
+    }
+    const sortedSelected = Array.from(selectedIndices).sort((a, b) => a - b).slice(0, 4);
+
+    for (const i of sortedSelected) {
       const img = allRefImages[i];
       const num = i + 1;
       initialParts.push({
-        text: `[FOTO ${num} / IMG ${num} — file: ${img.originalName}]`,
+        text: `[FOTO ${num} / IMG ${num} — file: ${img.originalName.replace(/^\d+_\d+_/, '')}]`,
       });
       initialParts.push({
         inlineData: {

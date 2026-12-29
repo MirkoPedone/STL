@@ -12,8 +12,8 @@ export const CAD_SKILLS: CadSkillDef[] = [
     label: 'Segnalibro Multicolore a Filo (AMS)',
     badge: '2 foto · .3MF',
     description:
-      'Un solo oggetto .3MF embedded: Base (Estrusore 1) + Foto 1 fronte e Foto 2 retro a filo (Estrusore 2), pronto per Bambu Studio.',
-    template: '/segnalibro-ams 50x150x2mm con Foto 1 sul fronte e Foto 2 sul retro, foro superiore 4mm',
+      'Un solo oggetto .3MF embedded: Base (Estrusore 1) + Foto 1 fronte e Foto 2 retro a filo (Estrusore 2), con semplificazione opzionale per ugello 0.4 mm.',
+    template: '/segnalibro-ams 50x150x2mm con Foto 1 sul fronte e Foto 2 sul retro, semplifica per ugello 0.4mm',
   },
   {
     command: '/da-3mf',

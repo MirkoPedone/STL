@@ -170,6 +170,11 @@ export const AGENT_TOOL_DECLARATIONS: FunctionDeclaration[] = [
           description:
             'Stile estrazione: "auto" (default: rileva automaticamente illustrazioni a colori/pastello -> "lineart" oppure sagome B/N -> "silhouette"), "silhouette" (Otsu), oppure "lineart" (estrazione contorni adattiva per disegni/anime/acquerelli).',
         },
+        detail_level: {
+          type: Type.STRING,
+          description:
+            'Livello dettaglio per stampa FDM: "normal" (default) oppure "simplified" (semplifica sfondi/texture complessi e ispessisce le linee per ugello 0.4 mm).',
+        },
         base_shape: {
           type: Type.STRING,
           description:
@@ -463,6 +468,9 @@ export async function executeAgentTool(
     }
     if (typeof args.art_style === 'string' && ['auto', 'silhouette', 'lineart'].includes(args.art_style.trim())) {
       cliArgs.push('--art-style', args.art_style.trim());
+    }
+    if (typeof args.detail_level === 'string' && ['normal', 'simplified'].includes(args.detail_level.trim())) {
+      cliArgs.push('--detail-level', args.detail_level.trim());
     }
     if (typeof args.base_shape === 'string' && ['auto', 'none', 'contour', 'rect'].includes(args.base_shape.trim())) {
       cliArgs.push('--base-shape', args.base_shape.trim());
