@@ -105,18 +105,26 @@ ${triLines.join('\n')}
   return { xml, faceCount: triLines.length, minZ };
 }
 
-function buildRotationZTransform(
-  rotDeg: number,
+function buildEulerTransform(
+  rxDeg: number,
+  ryDeg: number,
+  rzDeg: number,
   tx: number,
   ty: number,
   tz: number
 ): string {
-  const rad = (rotDeg * Math.PI) / 180;
-  const c = Math.abs(Math.cos(rad)) < 1e-6 ? 0 : Number(Math.cos(rad).toFixed(6));
-  const s = Math.abs(Math.sin(rad)) < 1e-6 ? 0 : Number(Math.sin(rad).toFixed(6));
-  // 3MF 4x3 row-major affine matrix: [m00 m01 m02 m10 m11 m12 m20 m21 m22 m30 m31 m32]
-  // For point [x y z 1] * M: x' = c*x - s*y + tx, y' = s*x + c*y + ty
-  return `${c} ${s} 0 ${-s} ${c} 0 0 0 1 ${tx.toFixed(4)} ${ty.toFixed(4)} ${tz.toFixed(4)}`;
+  const euler = new THREE.Euler(
+    (rxDeg * Math.PI) / 180,
+    (ryDeg * Math.PI) / 180,
+    (rzDeg * Math.PI) / 180,
+    'XYZ'
+  );
+  const m = new THREE.Matrix4().makeRotationFromEuler(euler);
+  const e = m.elements; // column-major: [m00, m10, m20, m30, m01, m11, m21, ...]
+  const f = (v: number) => (Math.abs(v) < 1e-6 ? 0 : Number(v.toFixed(6)));
+  // 3MF 4x3 row-major affine matrix for [x y z 1] * M:
+  // row0 = (m00, m10, m20), row1 = (m01, m11, m21), row2 = (m02, m12, m22), row3 = (tx, ty, tz)
+  return `${f(e[0])} ${f(e[1])} ${f(e[2])} ${f(e[4])} ${f(e[5])} ${f(e[6])} ${f(e[8])} ${f(e[9])} ${f(e[10])} ${tx.toFixed(4)} ${ty.toFixed(4)} ${tz.toFixed(4)}`;
 }
 
 function triggerDownload(bytes: Uint8Array, fileName: string, mimeType: string): void {
@@ -161,7 +169,7 @@ export async function exportMultiPlate3mf(
   const loader = new STLLoader();
   const meshCache = new Map<
     string,
-    { subObjectId: number; partModelPath: string; faceCount: number; minZ: number }
+    { subObjectId: number; partModelPath: string; faceCount: number; minZ: number; bbox: THREE.Box3 }
   >();
   const zipEntries: Record<string, Uint8Array> = {};
   const modelRelsEntries: string[] = [];
@@ -176,6 +184,8 @@ export async function exportMultiPlate3mf(
       if (!res.ok) continue;
       const buf = await res.arrayBuffer();
       const geom = loader.parse(buf);
+      geom.computeBoundingBox();
+      const bbox = (geom.boundingBox ?? new THREE.Box3()).clone();
       uniqueObjCounter++;
       const subObjectId = uniqueObjCounter;
       const subPath = `/3D/Objects/object_${subObjectId}.model`;
@@ -193,6 +203,7 @@ export async function exportMultiPlate3mf(
         partModelPath: subPath,
         faceCount,
         minZ,
+        bbox,
       });
     }
   }
@@ -282,12 +293,23 @@ export async function exportMultiPlate3mf(
       const itemUuid = makeUuid(rootObjId * 31 + 4);
       const safeGroupName = escapeXml(grp.name);
 
-      // Shared Z grounding for the entire assembly so top inlays stay flush at Z=1.6..2.0!
-      const groupMinZ = Math.min(...validMembers.map((m) => m.cached.minZ));
+      // Shared Z grounding for the entire assembly after XYZ rotation so it sits flush on Z=0!
+      const rxDeg = lead.rotationXDeg ?? 0;
+      const ryDeg = lead.rotationYDeg ?? 0;
+      const rzDeg = lead.rotationZDeg ?? 0;
+      const rotMat = new THREE.Matrix4().makeRotationFromEuler(
+        new THREE.Euler((rxDeg * Math.PI) / 180, (ryDeg * Math.PI) / 180, (rzDeg * Math.PI) / 180, 'XYZ')
+      );
+      let groupMinZ = Infinity;
+      for (const m of validMembers) {
+        const b = m.cached.bbox.clone().applyMatrix4(rotMat);
+        if (b.min.z < groupMinZ) groupMinZ = b.min.z;
+      }
+      if (!Number.isFinite(groupMinZ)) groupMinZ = 0;
       const tx = plateOriginX + bedCenterX + lead.localX;
       const ty = bedCenterY + lead.localY;
       const tz = -groupMinZ;
-      const transformStr = buildRotationZTransform(lead.rotationZDeg, tx, ty, tz);
+      const transformStr = buildEulerTransform(rxDeg, ryDeg, rzDeg, tx, ty, tz);
 
       const componentLines = validMembers.map(({ cached }, mIdx) => {
         const compUuid = makeUuid(rootObjId * 31 + 10 + mIdx);
@@ -459,8 +481,18 @@ export async function exportSinglePlateStl(
     }
 
     const cloned = baseGeom.clone();
-    cloned.rotateZ((inst.rotationZDeg * Math.PI) / 180);
-    cloned.translate(inst.localX, inst.localY, 0);
+    const rotMat = new THREE.Matrix4().makeRotationFromEuler(
+      new THREE.Euler(
+        ((inst.rotationXDeg ?? 0) * Math.PI) / 180,
+        ((inst.rotationYDeg ?? 0) * Math.PI) / 180,
+        ((inst.rotationZDeg ?? 0) * Math.PI) / 180,
+        'XYZ'
+      )
+    );
+    cloned.applyMatrix4(rotMat);
+    cloned.computeBoundingBox();
+    const minZ = cloned.boundingBox ? cloned.boundingBox.min.z : 0;
+    cloned.translate(inst.localX, inst.localY, -minZ);
     cloned.computeVertexNormals();
     group.add(new THREE.Mesh(cloned));
   }

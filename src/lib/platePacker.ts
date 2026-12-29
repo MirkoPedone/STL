@@ -10,7 +10,9 @@ export interface PlatePartInstance {
   localX: number;
   /** Center Y relative to the plate center (0 = middle of build plate) */
   localY: number;
-  rotationZDeg: 0 | 90 | 180 | 270;
+  rotationXDeg?: number;
+  rotationYDeg?: number;
+  rotationZDeg: number;
   effectiveWidthMm: number;
   effectiveDepthMm: number;
   overflowsPlate: boolean;
@@ -66,9 +68,10 @@ interface RawPlacement {
 
 function getEffectiveDims(
   meta: CompiledPartMeta,
-  rotDeg: 0 | 90 | 180 | 270
+  rotDeg: number
 ): { w: number; d: number } {
-  const swapped = rotDeg === 90 || rotDeg === 270;
+  const norm = ((rotDeg % 360) + 360) % 360;
+  const swapped = Math.abs(norm - 90) < 45 || Math.abs(norm - 270) < 45;
   return {
     w: swapped ? meta.depthMm : meta.widthMm,
     d: swapped ? meta.widthMm : meta.depthMm,
@@ -604,7 +607,8 @@ function repackSinglePlatePreservingRotation(
 
   for (const item of items) {
     const { w, d } = getEffectiveDims(item.partMeta, item.rotationZDeg);
-    const fit = bin.findBest(w + gapMm, d + gapMm, false, item.rotationZDeg);
+    const snapRot = ((((Math.round(item.rotationZDeg / 90) * 90) % 360) + 360) % 360) as 0 | 90 | 180 | 270;
+    const fit = bin.findBest(w + gapMm, d + gapMm, false, snapRot);
     if (fit) {
       bin.commit({ x: fit.x, y: fit.y, w: fit.w, h: fit.h });
       placements.push({
@@ -613,7 +617,7 @@ function repackSinglePlatePreservingRotation(
         y: fit.y,
         w,
         h: d,
-        rotDeg: item.rotationZDeg,
+        rotDeg: snapRot,
         overflows: false,
       });
     } else if (items.length === 1 && w <= bedMm.x + 0.05 && d <= bedMm.y + 0.05) {
@@ -624,7 +628,7 @@ function repackSinglePlatePreservingRotation(
         y: 0,
         w,
         h: d,
-        rotDeg: item.rotationZDeg,
+        rotDeg: snapRot,
         overflows: false,
       });
     } else {
@@ -634,7 +638,7 @@ function repackSinglePlatePreservingRotation(
         y: overflowCursorY,
         w,
         h: d,
-        rotDeg: item.rotationZDeg,
+        rotDeg: snapRot,
         overflows: true,
       });
       overflowCursorY += d + gapMm;
@@ -821,6 +825,52 @@ export function rotateInstanceInPlan(
       plan.marginMm
     );
   });
+
+  return summarizePlan(nextPlates, plan.bedMm, plan.gapMm, plan.marginMm);
+}
+
+export function setInstanceRotationInPlan(
+  plan: MultiPlatePlan,
+  instanceId: string,
+  rot: { x: number; y: number; z: number }
+): MultiPlatePlan {
+  const normAngle = (deg: number) => {
+    const r = Number((((deg % 360) + 360) % 360).toFixed(2));
+    return Math.abs(r - 360) < 1e-3 ? 0 : r;
+  };
+  const rx = normAngle(rot.x);
+  const ry = normAngle(rot.y);
+  const rz = normAngle(rot.z);
+
+  // If the target belongs to an embedded flush-inlay assembly, rotate all companions together!
+  let targetGroupKey: string | null = null;
+  for (const pl of plan.plates) {
+    const found = pl.items.find((i) => i.instanceId === instanceId);
+    if (found) {
+      const parsed = parseEmbeddedInlayPart(found.partName);
+      if (parsed) targetGroupKey = `${parsed.prefix}::${found.copyIndex}`;
+      break;
+    }
+  }
+
+  const nextPlates = plan.plates.map((pl) => ({
+    ...pl,
+    items: pl.items.map((i) => {
+      const parsed = parseEmbeddedInlayPart(i.partName);
+      const sameGroup =
+        targetGroupKey !== null && parsed !== null && `${parsed.prefix}::${i.copyIndex}` === targetGroupKey;
+      if (i.instanceId !== instanceId && !sameGroup) return i;
+      const { w, d } = getEffectiveDims(i.partMeta, rz);
+      return {
+        ...i,
+        rotationXDeg: rx,
+        rotationYDeg: ry,
+        rotationZDeg: rz,
+        effectiveWidthMm: w,
+        effectiveDepthMm: d,
+      };
+    }),
+  }));
 
   return summarizePlan(nextPlates, plan.bedMm, plan.gapMm, plan.marginMm);
 }

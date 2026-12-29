@@ -149,6 +149,7 @@ export interface AgentStreamEvent {
     | 'clarification'
     | 'done'
     | 'error';
+  projectId?: string;
   message?: string;
   step?: number;
   tool?: string;

@@ -180,7 +180,93 @@ app.get('/api/projects/:id/refs/:fileName', (req, res) => {
   res.sendFile(fullPath);
 });
 
-// 6. Run Agentic CAD Turn with NDJSON live event streaming
+interface ActiveRunJob {
+  projectId: string;
+  abortCtrl: AbortController;
+  events: unknown[];
+  subscribers: Set<express.Response>;
+  finished: boolean;
+}
+
+const activeRuns = new Map<string, ActiveRunJob>();
+
+function broadcastJobEvent(job: ActiveRunJob, ev: unknown): void {
+  job.events.push(ev);
+  const line = JSON.stringify(ev) + '\n';
+  for (const sub of Array.from(job.subscribers)) {
+    if (!sub.writableEnded) {
+      try {
+        sub.write(line);
+      } catch {
+        job.subscribers.delete(sub);
+      }
+    } else {
+      job.subscribers.delete(sub);
+    }
+  }
+}
+
+function finalizeJob(job: ActiveRunJob): void {
+  job.finished = true;
+  for (const sub of Array.from(job.subscribers)) {
+    if (!sub.writableEnded) {
+      try {
+        sub.end();
+      } catch {
+        // ignore
+      }
+    }
+  }
+  job.subscribers.clear();
+  setTimeout(() => {
+    if (activeRuns.get(job.projectId) === job) {
+      activeRuns.delete(job.projectId);
+    }
+  }, 15_000);
+}
+
+// 6a. Re-attach to an in-flight background agent run after a browser refresh (F5)
+app.get('/api/agent/stream/:projectId', (req, res) => {
+  const pid = String(req.params.projectId || '').trim();
+  const job = activeRuns.get(pid);
+  if (!job || job.finished) {
+    res.status(204).end();
+    return;
+  }
+
+  res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+
+  // Replay buffered events so the refreshed UI immediately shows current step & progress
+  for (const ev of job.events) {
+    if (!res.writableEnded) {
+      res.write(JSON.stringify(ev) + '\n');
+    }
+  }
+
+  job.subscribers.add(res);
+  res.on('close', () => {
+    job.subscribers.delete(res);
+  });
+});
+
+// 6b. Explicitly abort a running agent job (triggered only by the user's "Ferma" button)
+app.post('/api/agent/abort/:projectId', (req, res) => {
+  const pid = String(req.params.projectId || '').trim();
+  const job = activeRuns.get(pid);
+  if (!job || job.finished) {
+    res.json({ ok: true, aborted: false });
+    return;
+  }
+  job.abortCtrl.abort();
+  broadcastJobEvent(job, { type: 'error', message: 'Operazione interrotta dall’utente.' });
+  finalizeJob(job);
+  res.json({ ok: true, aborted: true });
+});
+
+// 6. Run Agentic CAD Turn with NDJSON live event streaming (survives page refresh!)
 app.post('/api/agent/run', upload.array('photos', 6), async (req, res) => {
   const message = String(req.body?.message || '').trim();
   const projectId = req.body?.projectId ? String(req.body.projectId).trim() : '';
@@ -238,41 +324,58 @@ app.post('/api/agent/run', upload.array('photos', 6), async (req, res) => {
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders();
 
-  const sendEvent = (ev: unknown) => {
-    if (!res.writableEnded) {
-      res.write(JSON.stringify(ev) + '\n');
-    }
-  };
+  const existingJob = activeRuns.get(project.id);
+  if (existingJob && !existingJob.finished) {
+    existingJob.abortCtrl.abort();
+    finalizeJob(existingJob);
+  }
 
-  const abortCtrl = new AbortController();
+  const job: ActiveRunJob = {
+    projectId: project.id,
+    abortCtrl: new AbortController(),
+    events: [],
+    subscribers: new Set([res]),
+    finished: false,
+  };
+  activeRuns.set(project.id, job);
+
+  // Page refresh closes the HTTP socket — detach subscriber ONLY, do NOT abort the background run!
   res.on('close', () => {
-    if (!res.writableEnded) abortCtrl.abort();
+    job.subscribers.delete(res);
   });
 
-  try {
-    const geminiKeyOverride = req.header('x-gemini-api-key') || undefined;
-    await runCadAgentTurn({
-      project,
-      userMessage: message || 'Analizza le immagini allegate e modella il pezzo CAD in scala reale.',
-      newImages: uploadedImages,
-      newImageUrls: savedImageUrls,
-      newModelNames: uploadedModels.map((m) => m.originalName),
-      baseVersion,
-      apiKeyOverride: geminiKeyOverride,
-      maxSteps,
-      signal: abortCtrl.signal,
-      onEvent: sendEvent,
-    });
-  } catch (err) {
-    if (!abortCtrl.signal.aborted) {
-      const errMsg = err instanceof Error ? err.message : 'Errore durante l’esecuzione dell’agente CAD.';
-      sendEvent({ type: 'error', message: errMsg });
+  // Immediately emit projectId so even a brand-new project persists its ID before F5
+  broadcastJobEvent(job, {
+    type: 'status',
+    projectId: project.id,
+    message: 'Agente CAD avviato...',
+  });
+
+  const geminiKeyOverride = req.header('x-gemini-api-key') || undefined;
+  void (async () => {
+    try {
+      await runCadAgentTurn({
+        project,
+        userMessage: message || 'Analizza le immagini allegate e modella il pezzo CAD in scala reale.',
+        newImages: uploadedImages,
+        newImageUrls: savedImageUrls,
+        newModelNames: uploadedModels.map((m) => m.originalName),
+        baseVersion,
+        apiKeyOverride: geminiKeyOverride,
+        maxSteps,
+        signal: job.abortCtrl.signal,
+        onEvent: (ev) => broadcastJobEvent(job, ev),
+      });
+    } catch (err) {
+      if (!job.abortCtrl.signal.aborted) {
+        const errMsg =
+          err instanceof Error ? err.message : 'Errore durante l’esecuzione dell’agente CAD.';
+        broadcastJobEvent(job, { type: 'error', message: errMsg });
+      }
+    } finally {
+      finalizeJob(job);
     }
-  } finally {
-    if (!res.writableEnded) {
-      res.end();
-    }
-  }
+  })();
 });
 
 // 7. Manual build123d code recompile (edit parameters directly and re-export STL + STEP + 4-view render!)

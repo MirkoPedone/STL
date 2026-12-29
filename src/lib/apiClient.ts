@@ -171,3 +171,61 @@ export async function streamAgentRunApi(
 
   return finalProject;
 }
+
+export async function attachAgentRunStreamApi(
+  projectId: string,
+  onEvent: (ev: AgentStreamEvent) => void,
+  signal?: AbortSignal
+): Promise<{ attached: boolean; project: ProjectRecord | null }> {
+  const res = await fetch(`/api/agent/stream/${encodeURIComponent(projectId)}`, {
+    method: 'GET',
+    headers: buildHeaders(),
+    signal,
+  });
+
+  if (res.status === 204 || !res.ok || !res.body) {
+    return { attached: false, project: null };
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let finalProject: ProjectRecord | null = null;
+
+  const processLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const ev = JSON.parse(trimmed) as AgentStreamEvent;
+    onEvent(ev);
+    if (ev.type === 'error') {
+      throw new Error(ev.message || 'Errore agente CAD.');
+    }
+    if (ev.project) {
+      finalProject = ev.project;
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() ?? '';
+    for (const line of lines) {
+      processLine(line);
+    }
+  }
+
+  if (buffer.trim()) {
+    processLine(buffer);
+  }
+
+  return { attached: true, project: finalProject };
+}
+
+export async function abortAgentRunApi(projectId: string): Promise<void> {
+  await fetch(`/api/agent/abort/${encodeURIComponent(projectId)}`, {
+    method: 'POST',
+    headers: buildHeaders(),
+  }).catch(() => {});
+}

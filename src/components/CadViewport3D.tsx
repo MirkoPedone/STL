@@ -399,9 +399,6 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       } else if (key === 'b') {
         e.preventDefault();
         setShowBounds((v) => !v);
-      } else if (key === 'r' && selectedInstance) {
-        e.preventDefault();
-        onRotateInstance(selectedInstance.instanceId);
       } else if (key === 'd' && selectedInstance) {
         e.preventDefault();
         onDuplicatePart(selectedInstance);
@@ -923,7 +920,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
                 type="button"
                 className="btn-tool"
                 onClick={() => onRotateInstance(selectedInstance.instanceId)}
-                title="Ruota di 90° sul piatto (tasto R)"
+                title="Ruota di 90° sul piatto"
               >
                 <RotateCw size={13} aria-hidden="true" />
                 <span>90°</span>

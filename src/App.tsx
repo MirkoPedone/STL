@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AgentStreamEvent,
   FilamentChoice,
   LiveToolStep,
   ProjectListItem,
@@ -18,6 +19,8 @@ import type {
   ServerStatusV2,
 } from './types';
 import {
+  abortAgentRunApi,
+  attachAgentRunStreamApi,
   deleteProjectApi,
   fetchProjectApi,
   fetchStatusV2,
@@ -249,12 +252,16 @@ export const App: React.FC = () => {
             const rec = await fetchProjectApi(targetId);
             if (!cancelled) {
               applyLoadedProject(rec, true);
+              void reattachIfRunning(rec.id);
             }
           } catch {
             // Stale project ID -> fall back to most recent available project if not explicit new
             if (!session.explicitNewDraft && list[0] && list[0].id !== targetId) {
               const fallback = await fetchProjectApi(list[0].id);
-              if (!cancelled) applyLoadedProject(fallback, true);
+              if (!cancelled) {
+                applyLoadedProject(fallback, true);
+                void reattachIfRunning(fallback.id);
+              }
             } else {
               saveGlobalSession({ activeProjectId: null });
               syncProjectIdToUrl(null, true);
@@ -531,10 +538,133 @@ export const App: React.FC = () => {
     [project]
   );
 
+  const activeRunProjectIdRef = useRef<string | null>(null);
+
+  const handleAgentStreamEvent = useCallback(
+    (ev: AgentStreamEvent) => {
+      if (ev.projectId) {
+        activeRunProjectIdRef.current = ev.projectId;
+        saveGlobalSession({
+          activeProjectId: ev.projectId,
+          explicitNewDraft: false,
+        });
+        syncProjectIdToUrl(ev.projectId, false);
+      }
+      if (ev.type === 'status' && ev.message) {
+        setLiveStatus(ev.message);
+      } else if (ev.type === 'thought' && ev.message) {
+        setLiveThought(ev.message);
+      } else if (ev.type === 'tool_start' && ev.tool) {
+        const newStep: LiveToolStep = {
+          id: `ls_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          step: ev.step || 1,
+          tool: ev.tool,
+          status: 'running',
+          message: ev.message || `Esecuzione ${ev.tool}...`,
+        };
+        setLiveSteps((prev) => [...prev, newStep]);
+      } else if (ev.type === 'tool_result' && ev.tool) {
+        setLiveSteps((prev) => {
+          const copy = [...prev];
+          for (let i = copy.length - 1; i >= 0; i--) {
+            if (copy[i].tool === ev.tool && copy[i].status === 'running') {
+              copy[i] = {
+                ...copy[i],
+                status: ev.ok ? 'ok' : 'error',
+                message: ev.summary || copy[i].message,
+                durationMs: ev.durationMs,
+                renderUrl: ev.renderUrl,
+              };
+              return copy;
+            }
+          }
+          return [
+            ...copy,
+            {
+              id: `ls_${Date.now()}`,
+              step: ev.step || 1,
+              tool: ev.tool!,
+              status: ev.ok ? 'ok' : 'error',
+              message: ev.summary || ev.tool!,
+              durationMs: ev.durationMs,
+              renderUrl: ev.renderUrl,
+            },
+          ];
+        });
+      } else if ((ev.type === 'done' || ev.type === 'clarification') && ev.project) {
+        const nextPrj = ev.project;
+        const newest = nextPrj.versions[nextPrj.versions.length - 1] ?? null;
+        setProject(nextPrj);
+        setViewedVersionNum(newest?.version ?? null);
+        if (newest && newest.parts.length > 0) {
+          setPlatePlan(createInitialMultiPlatePlan(newest.parts, nextPrj.bedMm));
+          setActivePlateId('all');
+        }
+        saveGlobalSession({
+          activeProjectId: nextPrj.id,
+          explicitNewDraft: false,
+        });
+        syncProjectIdToUrl(nextPrj.id, false);
+      }
+    },
+    []
+  );
+
+  // Seamlessly re-attach to an in-flight AI run after a browser refresh (F5)
+  const reattachIfRunning = useCallback(
+    async (projectId: string) => {
+      const ctrl = new AbortController();
+      let started = false;
+      try {
+        const res = await attachAgentRunStreamApi(
+          projectId,
+          (ev) => {
+            if (!started) {
+              started = true;
+              abortRef.current = ctrl;
+              activeRunProjectIdRef.current = projectId;
+              setRunning(true);
+              setRunError(null);
+              setLiveSteps([]);
+              setLiveThought('');
+              setLiveStatus('Riconnesso all’elaborazione in corso...');
+            }
+            handleAgentStreamEvent(ev);
+          },
+          ctrl.signal
+        );
+        if (res.attached) {
+          if (res.project) {
+            const newest = res.project.versions[res.project.versions.length - 1] ?? null;
+            setProject(res.project);
+            setViewedVersionNum(newest?.version ?? null);
+            if (newest && newest.parts.length > 0) {
+              setPlatePlan(createInitialMultiPlatePlan(newest.parts, res.project.bedMm));
+              setActivePlateId('all');
+            }
+          }
+          await refreshProjects();
+        }
+      } catch (err) {
+        if ((err as Error)?.name !== 'AbortError' && started) {
+          setRunError(err instanceof Error ? err.message : 'Errore durante la generazione CAD.');
+        }
+      } finally {
+        if (started) {
+          setRunning(false);
+          abortRef.current = null;
+          activeRunProjectIdRef.current = null;
+        }
+      }
+    },
+    [handleAgentStreamEvent, refreshProjects]
+  );
+
   const handleSendMessage = async (message: string, files: File[]) => {
     if (running) return;
     const ctrl = new AbortController();
     abortRef.current = ctrl;
+    activeRunProjectIdRef.current = project?.id ?? null;
     setRunning(true);
     setRunError(null);
     setLiveStatus('Connessione all’agente CAD...');
@@ -554,64 +684,7 @@ export const App: React.FC = () => {
           filament,
           baseVersion: baseVerToUse,
         },
-        (ev) => {
-          if (ev.type === 'status' && ev.message) {
-            setLiveStatus(ev.message);
-          } else if (ev.type === 'thought' && ev.message) {
-            setLiveThought(ev.message);
-          } else if (ev.type === 'tool_start' && ev.tool) {
-            const newStep: LiveToolStep = {
-              id: `ls_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-              step: ev.step || 1,
-              tool: ev.tool,
-              status: 'running',
-              message: ev.message || `Esecuzione ${ev.tool}...`,
-            };
-            setLiveSteps((prev) => [...prev, newStep]);
-          } else if (ev.type === 'tool_result' && ev.tool) {
-            setLiveSteps((prev) => {
-              const copy = [...prev];
-              for (let i = copy.length - 1; i >= 0; i--) {
-                if (copy[i].tool === ev.tool && copy[i].status === 'running') {
-                  copy[i] = {
-                    ...copy[i],
-                    status: ev.ok ? 'ok' : 'error',
-                    message: ev.summary || copy[i].message,
-                    durationMs: ev.durationMs,
-                    renderUrl: ev.renderUrl,
-                  };
-                  return copy;
-                }
-              }
-              return [
-                ...copy,
-                {
-                  id: `ls_${Date.now()}`,
-                  step: ev.step || 1,
-                  tool: ev.tool!,
-                  status: ev.ok ? 'ok' : 'error',
-                  message: ev.summary || ev.tool!,
-                  durationMs: ev.durationMs,
-                  renderUrl: ev.renderUrl,
-                },
-              ];
-            });
-          } else if ((ev.type === 'done' || ev.type === 'clarification') && ev.project) {
-            const nextPrj = ev.project;
-            const newest = nextPrj.versions[nextPrj.versions.length - 1] ?? null;
-            setProject(nextPrj);
-            setViewedVersionNum(newest?.version ?? null);
-            if (newest && newest.parts.length > 0) {
-              setPlatePlan(createInitialMultiPlatePlan(newest.parts, bedMm));
-              setActivePlateId('all');
-            }
-            saveGlobalSession({
-              activeProjectId: nextPrj.id,
-              explicitNewDraft: false,
-            });
-            syncProjectIdToUrl(nextPrj.id, false);
-          }
-        },
+        handleAgentStreamEvent,
         ctrl.signal
       );
 
@@ -637,6 +710,7 @@ export const App: React.FC = () => {
     } finally {
       setRunning(false);
       abortRef.current = null;
+      activeRunProjectIdRef.current = null;
     }
   };
 
@@ -651,6 +725,10 @@ export const App: React.FC = () => {
   };
 
   const handleAbortRun = () => {
+    const pid = activeRunProjectIdRef.current || project?.id;
+    if (pid) {
+      void abortAgentRunApi(pid);
+    }
     abortRef.current?.abort();
     notify('Esecuzione interrotta');
   };
