@@ -339,7 +339,7 @@ ${componentLines.join('\n')}
       <metadata key="source_object_id" value="0"/>
       <metadata key="source_volume_id" value="0"/>
       <metadata key="extruder" value="${extruderIdx}"/>
-      <metadata face_count="${cached.faceCount}"/>
+      <mesh_stat face_count="${cached.faceCount}" edges_fixed="0" degenerate_facets="0" facets_removed="0" facets_reversed="0" backwards_edges="0"/>
     </part>`;
       });
 
@@ -411,7 +411,7 @@ ${modelRelsEntries.join('\n')}
 
   zipEntries['3D/3dmodel.model'] = strToU8(`<?xml version="1.0" encoding="UTF-8"?>
 <model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:BambuStudio="http://schemas.bambulab.com/package/2021" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" requiredextensions="p">
- <metadata name="Application">BambuStudio-02.00.00.00</metadata>
+ <metadata name="Application">BambuStudio-02.09.02.62</metadata>
  <metadata name="BambuStudio:3mfVersion">1</metadata>
  <metadata name="Title">${safeTitle}</metadata>
  <metadata name="CreationDate">${todayIso}</metadata>
@@ -424,6 +424,15 @@ ${rootResourceObjects.join('\n')}
 ${rootBuildItems.join('\n')}
  </build>
 </model>
+`);
+
+  zipEntries['Metadata/slice_info.config'] = strToU8(`<?xml version="1.0" encoding="UTF-8"?>
+<config>
+  <header>
+    <header_item key="X-BBL-Client-Type" value="slicer"/>
+    <header_item key="X-BBL-Client-Version" value="02.09.02.62"/>
+  </header>
+</config>
 `);
 
   zipEntries['Metadata/model_settings.config'] = strToU8(`<?xml version="1.0" encoding="UTF-8"?>

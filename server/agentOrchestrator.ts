@@ -59,6 +59,7 @@ IL TUO WORKFLOW OBBLIGATORIO (come un vero ingegnere CAD):
    - **NON riscrivere mai il modello da zero** e **NON dimenticare o rimuovere** feature, quote, scanalature, maniglie, sponde, fori, smussi, giochi di accoppiamento o parti già introdotte nelle versioni precedenti (a meno che l'utente non chieda espressamente di eliminarle).
    - Mantieni invariati i nomi delle chiavi delle parti nel dizionario \`build_parts()\` se non ti è stato chiesto di rinominarle o dividerle.
    - Osserva attentamente la **scheda a 4 viste della versione attuale \`vX\`** (se allegata) per capire esattamente cosa sta vedendo l'utente prima di applicare la modifica.
+   - **RIFERIMENTI A VERSIONI PRECEDENTI CITATE IN CHAT (es. "come in v3", "versione 5", "riprendi da v7")**: quando l'utente cita una o più versioni precedenti nel messaggio, nel prompt trovi la sezione \`VERSIONI PRECEDENTI CITATE ESPLICITAMENTE DALL'UTENTE\` con codice/parametri completi, riepilogo chat e scheda 4 viste di ciascuna versione citata. Usa ESATTAMENTE quei dati per recuperare o combinare quote, foto, feature o geometrie di quella versione!
 1. **ANALISI E CHIARIMENTI**:
    - Leggi attentamente la richiesta e osserva eventuali immagini/tavole tecniche allegate.
    - Se la richiesta contiene un CONFLITTO GRAVE (es. due varianti complete diverse incollate insieme nello stesso testo, come due dimensioni di tagliapalle in conflitto) oppure mancano misure essenziali non deducibili, chiama SUBITO \`ask_user_clarification\` con 2–3 opzioni chiare invece di tirare a indovinare!
@@ -196,7 +197,9 @@ function buildSkillDirective(userMessage: string): string {
     '/meccanico':
       'USA `compile_build123d` (e `lookup_standard_engineering` se servono fori ISO/inserti/giochi FDM) per modellare il pezzo meccanico B-Rep con quote esatte al millimetro.',
     '/modifica':
-      'APPLICA UNA MODIFICA CHIRURGICA partendo ESATTAMENTE dal codice/parametri della versione di partenza, toccando SOLO ciò che è richiesto.',
+      'APPLICA UNA MODIFICA CHIRURGICA partendo ESATTAMENTE dal codice/parametri della versione di partenza (o della versione `vN` citata dall’utente), toccando SOLO ciò che è richiesto.',
+    '/da-versione':
+      'RIPRENDI O COMBINA LA/LE VERSIONI PRECEDENTI CITATE DALL’UTENTE (es. `v3`, `v7`): usa il codice, i parametri `trace_image_to_3d`, le foto e la scheda 4 viste della versione citata riportati nella sezione `VERSIONI PRECEDENTI CITATE ESPLICITAMENTE DALL’UTENTE` e applica solo le variazioni richieste.',
   };
   const instruction = map[cmd];
   if (!instruction) return '';
@@ -319,6 +322,50 @@ export async function runCadAgentTurn(params: RunAgentTurnParams): Promise<Proje
     }
   }
 
+  // Detect explicit mentions of prior versions in userMessage (e.g. "v4", "ver 3", "versione 7")
+  const citedVersionNums = new Set<number>();
+  const verMentionRe = /\b(?:v|ver|versione)\s*#?\s*(\d{1,3})\b/gi;
+  let vm: RegExpExecArray | null;
+  while ((vm = verMentionRe.exec(userMessage)) !== null) {
+    const vNum = Number(vm[1]);
+    if (
+      Number.isInteger(vNum) &&
+      vNum > 0 &&
+      vNum !== baseVersionRecord?.version &&
+      project.versions.some((v) => v.version === vNum)
+    ) {
+      citedVersionNums.add(vNum);
+    }
+  }
+  const citedVersions = Array.from(citedVersionNums)
+    .sort((a, b) => a - b)
+    .slice(-2)
+    .map((n) => project.versions.find((v) => v.version === n)!)
+    .filter(Boolean);
+
+  // Attach 4-view render PNGs of any explicitly cited prior versions so Gemini Vision sees them too!
+  for (const cv of citedVersions) {
+    if (!cv.renderUrl) continue;
+    const cvRenderFile = path.basename(cv.renderUrl);
+    const cvRenderPath = path.join(getVersionDir(project.id, cv.version), cvRenderFile);
+    if (fs.existsSync(cvRenderPath)) {
+      try {
+        const buf = fs.readFileSync(cvRenderPath);
+        initialParts.push({
+          text: `[SCHEDA 4 VISTE DELLA VERSIONE CITATA DALL'UTENTE: v${cv.version}]`,
+        });
+        initialParts.push({
+          inlineData: {
+            data: buf.toString('base64'),
+            mimeType: 'image/png',
+          },
+        });
+      } catch {
+        // ignore unreadable render
+      }
+    }
+  }
+
   // Keep full initial user spec (#1) + last 16 messages so original requirements NEVER drop out of context
   const allPriorMessages = project.messages.slice(0, -1);
   const recentTurns = allPriorMessages.slice(-16);
@@ -408,6 +455,39 @@ export async function runCadAgentTurn(params: RunAgentTurnParams): Promise<Proje
 REGOLA OBBLIGATORIA: l'utente HA GIÀ RISPOSTO al tuo dubbio. NON chiedere ulteriori chiarimenti e NON ripetere mai la domanda. Applica subito la scelta dell'utente alla richiesta originale e procedi immediatamente con la modellazione!\n`
     : '';
 
+  const citedVersionsBlock =
+    citedVersions.length > 0
+      ? `\n🔍 VERSIONI PRECEDENTI CITATE ESPLICITAMENTE DALL'UTENTE (${citedVersions
+          .map((v) => `v${v.version}`)
+          .join(', ')}):\n${citedVersions
+          .map((cv) => {
+            const assistantMsgIdx = allPriorMessages.findIndex(
+              (m) => m.role === 'assistant' && m.version === cv.version
+            );
+            const assistantMsg = assistantMsgIdx >= 0 ? allPriorMessages[assistantMsgIdx] : undefined;
+            const triggerUserMsg =
+              assistantMsgIdx > 0
+                ? allPriorMessages
+                    .slice(0, assistantMsgIdx)
+                    .reverse()
+                    .find((m) => m.role === 'user')
+                : undefined;
+            const partsDetail = cv.parts
+              .map((p) => `${p.name} (${p.widthMm}×${p.depthMm}×${p.heightMm} mm)`)
+              .join(', ');
+            return [
+              `--- DETTAGLIO VERSIONE v${cv.version}${cv.parentVersion ? ` (derivata da v${cv.parentVersion})` : ''} ---`,
+              `Parti in v${cv.version}: ${partsDetail || 'nessuna'}`,
+              triggerUserMsg ? `Richiesta utente per v${cv.version}: "${triggerUserMsg.text.slice(0, 400)}"` : '',
+              assistantMsg ? `Riepilogo consegna v${cv.version}: "${assistantMsg.text.slice(0, 500)}"` : '',
+              cv.code ? `Codice / Ricetta completa di v${cv.version}:\n\`\`\`python\n${cv.code}\n\`\`\`` : '',
+            ]
+              .filter(Boolean)
+              .join('\n');
+          })
+          .join('\n\n')}\n`
+      : '';
+
   const refModels = loadProjectReferenceModels(project.id);
   const refModelsBlock =
     refModels.length > 0
@@ -441,7 +521,7 @@ FILAMENTO SELEZIONATO: ${filamentPromptLine}
 IMMAGINI DI RIFERIMENTO ORIGINALI: ${allRefImages.length} | MODELLI 3D DI RIFERIMENTO: ${refModels.length} | SCHEDA 4 VISTE ATTUALE ALLEGATA: ${
     attachedCurrentRender ? `SÌ (v${baseVersionRecord?.version})` : 'NO'
   }
-${versionsChangelogBlock}${paramsBlock}${historyBlock}${currentCodeBlock}${refModelsBlock}${clarificationAnswerBlock}${skillDirectiveBlock}
+${versionsChangelogBlock}${paramsBlock}${historyBlock}${currentCodeBlock}${citedVersionsBlock}${refModelsBlock}${clarificationAnswerBlock}${skillDirectiveBlock}
 NUOVO MESSAGGIO DELL'UTENTE:
 ${userMessage}
 

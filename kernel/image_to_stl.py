@@ -30,6 +30,7 @@ from scipy import ndimage
 from shapely.affinity import scale as shp_scale
 from shapely.affinity import translate as shp_translate
 from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box
+from shapely.geometry.polygon import orient as shp_orient
 from shapely.ops import nearest_points, unary_union
 
 
@@ -534,7 +535,9 @@ def shapely_polygons_to_b3d_solid(polys: list[Polygon], thickness_mm: float, z_o
     from build123d import Compound, Face, Location, Vector, Wire, extrude
 
     solids = []
-    for poly in polys:
+    for raw_poly in polys:
+        # Enforce CCW exterior & CW holes so OpenCASCADE normals always point strictly outward (+Z)
+        poly = shp_orient(raw_poly, sign=1.0)
         ext_coords = list(poly.exterior.coords)
         if len(ext_coords) < 4:
             continue
@@ -569,6 +572,27 @@ def shapely_polygons_to_b3d_solid(polys: list[Polygon], thickness_mm: float, z_o
     if not solids:
         raise ValueError("Impossibile estrudere i poligoni in un solido 3D valido.")
     return solids[0] if len(solids) == 1 else Compound(children=solids)
+
+
+def _fuse_b3d_shapes(shapes: list[Any]) -> Any:
+    """Boolean-fuses stacked/touching build123d solids into a single watertight manifold solid."""
+    from build123d import Compound
+
+    flat: list[Any] = []
+    for s in shapes:
+        if s is None:
+            continue
+        sols = list(s.solids()) if hasattr(s, "solids") else [s]
+        flat.extend(sols if sols else [s])
+    if not flat:
+        raise ValueError("Nessun solido da fondere.")
+    if len(flat) == 1:
+        return flat[0]
+    try:
+        fused = flat[0].fuse(*flat[1:])
+        return fused
+    except Exception:
+        return Compound(children=flat)
 
 
 def build_rect_plaque_solid(
@@ -614,7 +638,9 @@ def build_rect_plaque_solid(
             relief_geoms.extend(_extract_polys(border_ring, 0.2))
 
     # Back face deboss (Z = 0 .. deboss_depth_mm) vs solid core (Z = deboss_depth_mm .. base_h)
+    # Overlap layers slightly (0.02 mm) and boolean-fuse so there are ZERO coplanar/non-manifold edges!
     children = []
+    eps = 0.02
     if back_deboss_polys and deboss_depth_mm > 0.15 and base_h > deboss_depth_mm + 0.35:
         shifted_back = (
             [shp_translate(p, yoff=art_y_offset) for p in back_deboss_polys]
@@ -626,7 +652,7 @@ def build_rect_plaque_solid(
         bottom_polys = _extract_polys(bottom_engraved, 0.1)
         if bottom_polys:
             children.append(
-                shapely_polygons_to_b3d_solid(bottom_polys, thickness_mm=deboss_depth_mm, z_offset=0.0)
+                shapely_polygons_to_b3d_solid(bottom_polys, thickness_mm=deboss_depth_mm + eps, z_offset=0.0)
             )
             children.append(
                 shapely_polygons_to_b3d_solid(
@@ -645,10 +671,10 @@ def build_rect_plaque_solid(
         relief_clean = _extract_polys(relief_union, 0.08)
         if relief_clean:
             children.append(
-                shapely_polygons_to_b3d_solid(relief_clean, thickness_mm=relief_h, z_offset=base_h)
+                shapely_polygons_to_b3d_solid(relief_clean, thickness_mm=relief_h + eps, z_offset=base_h - eps)
             )
 
-    return children[0] if len(children) == 1 else Compound(children=children)
+    return _fuse_b3d_shapes(children)
 
 
 def build_flush_inlay_solids(
@@ -705,26 +731,37 @@ def build_flush_inlay_solids(
     back_clean = prepare_inlay(back_polys) if back_polys else []
 
     base_children = []
+    eps = 0.02
     if back_clean:
         back_union = unary_union(back_clean)
         bottom_base_polys = _extract_polys(plate_poly.difference(back_union), 0.08)
         if bottom_base_polys:
-            base_children.append(shapely_polygons_to_b3d_solid(bottom_base_polys, thickness_mm=d, z_offset=0.0))
-        base_children.append(shapely_polygons_to_b3d_solid([plate_poly], thickness_mm=core_h, z_offset=d))
+            base_children.append(
+                shapely_polygons_to_b3d_solid(bottom_base_polys, thickness_mm=d + eps, z_offset=0.0)
+            )
+        base_children.append(
+            shapely_polygons_to_b3d_solid([plate_poly], thickness_mm=core_h, z_offset=d)
+        )
         top_z = d + core_h
     else:
-        base_children.append(shapely_polygons_to_b3d_solid([plate_poly], thickness_mm=core_h, z_offset=0.0))
+        base_children.append(
+            shapely_polygons_to_b3d_solid([plate_poly], thickness_mm=core_h, z_offset=0.0)
+        )
         top_z = core_h
 
     if front_clean:
         front_union = unary_union(front_clean)
         top_base_polys = _extract_polys(plate_poly.difference(front_union), 0.08)
         if top_base_polys:
-            base_children.append(shapely_polygons_to_b3d_solid(top_base_polys, thickness_mm=d, z_offset=top_z))
+            base_children.append(
+                shapely_polygons_to_b3d_solid(top_base_polys, thickness_mm=d + eps, z_offset=top_z - eps)
+            )
     else:
-        base_children.append(shapely_polygons_to_b3d_solid([plate_poly], thickness_mm=d, z_offset=top_z))
+        base_children.append(
+            shapely_polygons_to_b3d_solid([plate_poly], thickness_mm=d + eps, z_offset=top_z - eps)
+        )
 
-    base_solid = base_children[0] if len(base_children) == 1 else Compound(children=base_children)
+    base_solid = _fuse_b3d_shapes(base_children)
     result: list[tuple[str, Any]] = [("Base", base_solid)]
 
     if front_clean:

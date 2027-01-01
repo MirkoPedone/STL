@@ -541,11 +541,32 @@ export async function executeAgentTool(
     }));
 
     const combined = (res.data.combined || {}) as Record<string, unknown>;
+    const backIdxRaw = Number(args.back_image_index);
+    const backImgInfo =
+      Number.isFinite(backIdxRaw) && backIdxRaw >= 1 && backIdxRaw <= refImages.length
+        ? `[${Math.floor(backIdxRaw)}] ${refImages[Math.floor(backIdxRaw) - 1].originalName}`
+        : 'nessuna';
+    const fullArgsJson = JSON.stringify({
+      image_index: chosenIdx + 1,
+      ...(Number.isFinite(backIdxRaw) ? { back_image_index: Math.floor(backIdxRaw) } : {}),
+      part_name: partName,
+      width_mm: widthMm,
+      ...(args.max_depth_mm ? { max_depth_mm: Number(args.max_depth_mm) } : {}),
+      thickness_mm: thicknessMm,
+      mode,
+      ...(args.art_style ? { art_style: args.art_style } : {}),
+      ...(args.detail_level ? { detail_level: args.detail_level } : {}),
+      ...(args.base_shape ? { base_shape: args.base_shape } : {}),
+      ...(args.double_sided_mode ? { double_sided_mode: args.double_sided_mode } : {}),
+      ...(args.corner_radius_mm !== undefined ? { corner_radius_mm: Number(args.corner_radius_mm) } : {}),
+      ...(args.border_width_mm !== undefined ? { border_width_mm: Number(args.border_width_mm) } : {}),
+      ...(args.hole_diameter_mm !== undefined ? { hole_diameter_mm: Number(args.hole_diameter_mm) } : {}),
+    });
     const recipeSummary = [
       `# Generato automaticamente tramite trace_image_to_3d`,
-      `# Immagine sorgente: [${chosenIdx + 1}] ${chosenImg.originalName}`,
-      `# Parametri: part_name=${JSON.stringify(partName)}, width_mm=${widthMm}, thickness_mm=${thicknessMm}, mode=${JSON.stringify(mode)}`,
-      `# Per modifiche (es. spessore, larghezza, modalità connected/relief), richiama trace_image_to_3d con i nuovi parametri.`,
+      `# Immagine fronte: [${chosenIdx + 1}] ${chosenImg.originalName} | Immagine retro: ${backImgInfo}`,
+      `# Parametri completi: ${fullArgsJson}`,
+      `# Per modifiche o riferimenti a questa versione, richiama trace_image_to_3d partendo da questi parametri.`,
     ].join('\n');
 
     ctx.latestCode = recipeSummary;

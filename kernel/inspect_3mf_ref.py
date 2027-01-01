@@ -73,6 +73,36 @@ def _parse_3mf_metadata(path: Path) -> dict[str, Any]:
     }
 
 
+def _load_3mf_geoms_stdlib(path: Path) -> list[tuple[str, trimesh.Trimesh]]:
+    """Loads meshes from a .3mf archive using Python stdlib XML (no lxml dependency)."""
+    import numpy as np
+
+    geoms: list[tuple[str, trimesh.Trimesh]] = []
+    with zipfile.ZipFile(path, "r") as zf:
+        model_files = sorted(n for n in zf.namelist() if n.lower().endswith(".model"))
+        for mf in model_files:
+            try:
+                root = ET.fromstring(zf.read(mf))
+            except Exception:
+                continue
+            for obj in root.iter():
+                if _strip_ns(obj.tag) != "object":
+                    continue
+                oid = obj.attrib.get("id", Path(mf).stem)
+                verts: list[list[float]] = []
+                faces: list[list[int]] = []
+                for elem in obj.iter():
+                    tag = _strip_ns(elem.tag)
+                    if tag == "vertex":
+                        verts.append([float(elem.attrib["x"]), float(elem.attrib["y"]), float(elem.attrib["z"])])
+                    elif tag == "triangle":
+                        faces.append([int(elem.attrib["v1"]), int(elem.attrib["v2"]), int(elem.attrib["v3"])])
+                if verts and faces:
+                    m = trimesh.Trimesh(vertices=np.array(verts), faces=np.array(faces), process=False)
+                    geoms.append((oid, m))
+    return geoms
+
+
 def inspect_reference_model(file_path: Path) -> dict[str, Any]:
     ext = file_path.suffix.lower()
     if ext not in (".3mf", ".stl"):
@@ -80,14 +110,17 @@ def inspect_reference_model(file_path: Path) -> dict[str, Any]:
 
     meta_3mf = _parse_3mf_metadata(file_path) if ext == ".3mf" else {"objectCount": 1, "partNames": {}, "partExtruders": {}}
 
-    loaded = trimesh.load(str(file_path))
     geoms: list[tuple[str, trimesh.Trimesh]] = []
-    if isinstance(loaded, trimesh.Scene):
-        for gname, g in loaded.geometry.items():
-            if isinstance(g, trimesh.Trimesh) and len(g.faces) > 0:
-                geoms.append((str(gname), g))
-    elif isinstance(loaded, trimesh.Trimesh) and len(loaded.faces) > 0:
-        geoms.append((file_path.stem, loaded))
+    if ext == ".3mf":
+        geoms = _load_3mf_geoms_stdlib(file_path)
+    else:
+        loaded = trimesh.load(str(file_path))
+        if isinstance(loaded, trimesh.Scene):
+            for gname, g in loaded.geometry.items():
+                if isinstance(g, trimesh.Trimesh) and len(g.faces) > 0:
+                    geoms.append((str(gname), g))
+        elif isinstance(loaded, trimesh.Trimesh) and len(loaded.faces) > 0:
+            geoms.append((file_path.stem, loaded))
 
     if not geoms:
         return {"ok": False, "error": "Nessuna geometria 3D valida trovata nel file."}

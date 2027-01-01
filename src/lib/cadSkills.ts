@@ -60,7 +60,15 @@ export const CAD_SKILLS: CadSkillDef[] = [
     label: 'Modifica chirurgica versione attuale',
     badge: 'Solo delta',
     description:
-      'Modifica solo la quota o dettaglio richiesto partendo dal codice corrente, senza toccare il resto del modello.',
+      'Modifica solo la quota o dettaglio richiesto partendo dalla versione corrente, senza toccare il resto del modello.',
     template: '/modifica ',
+  },
+  {
+    command: '/da-versione',
+    label: 'Riprendi o combina versione precedente (vN)',
+    badge: 'Storico v1..vN',
+    description:
+      'Cita una o più versioni della chat (es. v3, v7) per recuperarne quote, codice, foto usate e scheda 4 viste o combinarle.',
+    template: '/da-versione riprendi la base di v4 ma ',
   },
 ];
